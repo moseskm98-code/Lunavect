@@ -27,7 +27,9 @@ struct TokenMonitorRow: Identifiable, Equatable {
         let weekStart = now.addingTimeInterval(-7 * 86400), hourAgo = now.addingTimeInterval(-3600)
         return tokens.ledger.sessions.values.compactMap { session in
             guard let last = session.last, last >= (onlyRecent ? hourAgo : weekStart) else { return nil }
-            let week = snapshots.first { $0.provider == session.provider }?.weekly
+            let week = snapshots.first { $0.provider == session.provider }.flatMap {
+                $0.isStale(window: $0.weekly, now: now) ? nil : $0.weekly
+            }
             let share = tokens.share(of: session, window: week, now: now)
             let model = session.models.max { $0.value.weight(session.provider) < $1.value.weight(session.provider) }?.key ?? ""
             let weight = session.total.weight(session.provider)
@@ -120,6 +122,7 @@ struct TokenMonitorView: View {
             }.width(min: 96, ideal: 104)
             TableColumn(L("Сейчас"), value: \.perHour) { row in
                 Text(row.perHour >= 0.05 ? L("{0} в час", Self.percent(row.perHour)) : "—").monospacedDigit()
+                    .help("Темп за последние 15 минут в пересчёте на час.")
             }.width(min: 70, ideal: 90)
             TableColumn(L("Активность"), value: \.last) { row in
                 Text(row.last.formatted(.relative(presentation: .named).locale(L10n.locale))).foregroundStyle(.secondary)

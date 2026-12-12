@@ -63,7 +63,7 @@ import WeekleftCore
                 continuation.resume(returning: (copy, report))
             }
         }
-        let changed = report.filesRead > 0 || updated.caughtUp != ledger.caughtUp
+        let changed = report.filesRead > 0 || updated.caughtUp != ledger.caughtUp || updated.hasSessionMinutes != ledger.hasSessionMinutes
         if changed {
             var value = updated
             onDaily?(value.daily, replaceFrom(value, now: now))

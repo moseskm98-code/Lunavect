@@ -137,6 +137,7 @@ struct IslandLimit: Equatable, Identifiable {
     let fiveHour: String
     var date: String? = nil
     var remaining: Double? = nil
+    var resetsAt: Date? = nil
 
     static func make(snapshots: [UsageSnapshot], providers: [ProviderID], now: Date = Date()) -> [IslandLimit] {
         var weekly = MenuBarLimitsPreferences(enabled: true); weekly.period = .weekly
@@ -145,8 +146,36 @@ struct IslandLimit: Equatable, Identifiable {
         return MenuBarLimitEntry.make(snapshots: snapshots, providers: providers, preferences: weekly, now: now).map { entry in
             IslandLimit(provider: entry.provider, week: entry.value,
                         fiveHour: five.first { $0.provider == entry.provider }?.value ?? "—", date: entry.resetDate,
-                        remaining: entry.stale ? nil : entry.remaining)
+                        remaining: entry.stale ? nil : entry.remaining,
+                        resetsAt: snapshots.first { $0.provider == entry.provider }?.weekly?.resetsAt)
         }
+    }
+}
+
+/// A projection of the weekly balance at the current aggregate pace.
+struct IslandForecast: Equatable {
+    let compact: String
+    let detail: String
+
+    static func make(remaining: Double?, pace: Double?, reset: Date?, now: Date) -> Self? {
+        guard let remaining, remaining.isFinite, remaining > 0,
+              let pace, pace.isFinite, pace > 0 else { return nil }
+        let minutes = remaining / pace * 60
+        guard minutes.isFinite else { return nil }
+        if let reset {
+            let left = reset.timeIntervalSince(now)
+            guard left > 0 else { return nil }
+            if minutes * 60 >= left {
+                return Self(compact: "до сброса", detail: "При текущем темпе хватит до планового сброса.")
+            }
+        }
+        guard minutes <= 7 * 24 * 60 else { return nil }
+        let hours = Int(minutes / 60)
+        let rest = Int(minutes) % 60
+        let text = hours == 0 ? (rest == 0 ? "<1 мин" : "≈\(rest) мин") :
+            "≈\(hours) ч" + (rest == 0 ? "" : " \(rest) мин")
+        let small = hours > 0 && rest > 0 ? "≈\(hours) ч \(rest) м" : text
+        return Self(compact: small, detail: "При текущем темпе хватит на " + text + ".")
     }
 }
 
@@ -244,6 +273,11 @@ struct IslandOutcome: Equatable {
             sum += pace
         }
         return sum
+    }
+
+    var forecast: IslandForecast? {
+        IslandForecast.make(remaining: displayedLimit?.remaining, pace: activePace,
+                            reset: displayedLimit?.resetsAt, now: now)
     }
 
     var closedSize: CGSize {
@@ -360,11 +394,31 @@ struct IslandView: View {
     private var ears: some View {
         HStack(spacing: 0) {
             if manual.options.swapped { quotaEar }
-            else { sessionEar.frame(width: sideWidth, alignment: .trailing) }
+            else { sessionSide }
             Color.clear.frame(width: state.notch.width)
-            if manual.options.swapped { sessionEar.frame(width: sideWidth, alignment: .leading) }
+            if manual.options.swapped { sessionSide }
             else { quotaEar }
         }.opacity(state.hasSignal ? 1 : 0).font(.system(size: 12, weight: .semibold)).monospacedDigit()
+    }
+
+    private var sessionSide: some View {
+        let swapped = manual.options.swapped
+        return sessionEar
+            .frame(width: sideWidth, alignment: swapped ? .leading : .trailing)
+            .overlay(alignment: swapped ? .trailing : .leading) {
+                if let forecast = state.forecast {
+                    Button { navigate(.credits) } label: {
+                        Text(forecast.compact)
+                            .font(.system(size: 11, weight: .medium)).monospacedDigit()
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                            .foregroundStyle(IslandPalette.muted)
+                            .frame(width: max(0, sideWidth - IslandLayout.ear), height: state.notch.height)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                        .accessibilityLabel(forecast.detail)
+                        .help(forecast.detail + " Темп за последние 15 минут.")
+                }
+            }
     }
 
     private var sessionEar: some View {
@@ -438,6 +492,7 @@ struct IslandView: View {
         case .credits:
             ScrollView {
                 IslandCredits(manual: manual, resets: resets, limits: state.limits, now: state.now,
+                              forecast: state.forecast, forecastProvider: state.displayedLimit?.provider,
                               options: { navigate(.options) }, close: close).padding(.horizontal, 4)
             }
         case .options:
@@ -981,7 +1036,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
         let known = Set(order)
         order += rows.map(\.id).filter { !known.contains($0) }
         let now = Date()
-        if state.page == .credits { state.now = now }
+        if state.expanded && (state.page == .credits || now.timeIntervalSince(state.now) >= 15) { state.now = now }
         if state.hidePrompts != manual.options.privacy { state.hidePrompts = manual.options.privacy }
         let visible = rows.filter { row in
             row.effectivePhase(now: now) != .ready || (manual.options.showCompleted && now.timeIntervalSince(row.updatedAt) < 30)
@@ -1206,6 +1261,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
 
     private func expand() {
         guard enabled, !state.expanded, let panel else { return }
+        state.now = Date()
         state.expanded = true
         update()
         panel.ignoresMouseEvents = expandedRect?.contains(NSEvent.mouseLocation) != true

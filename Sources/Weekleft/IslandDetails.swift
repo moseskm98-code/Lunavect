@@ -55,6 +55,8 @@ struct IslandCredits: View {
     @ObservedObject var resets: CodexResets
     let limits: [IslandLimit]
     let now: Date
+    let forecast: IslandForecast?
+    let forecastProvider: ProviderID?
     let options: () -> Void
     let close: () -> Void
     @State private var choosing = false
@@ -87,8 +89,10 @@ struct IslandCredits: View {
                                     .frame(width: proxy.size.width * min(1, max(0, remaining / 100)))
                             }
                         }.frame(height: 5)
-                        if item.provider == .codex, let forecast = manual.forecast {
-                            Text(forecast).foregroundStyle(IslandPalette.muted)
+                        if item.provider == forecastProvider, let forecast {
+                            Text(forecast.detail).foregroundStyle(IslandPalette.muted)
+                                .lineLimit(1).minimumScaleFactor(0.85)
+                                .help("Оценка по расходу активных чатов за последние 15 минут.")
                         }
                     }
                 }.padding(.horizontal, 4)

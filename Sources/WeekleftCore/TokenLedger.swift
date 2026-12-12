@@ -66,7 +66,33 @@ public struct SessionTokens: Codable, Sendable, Equatable {
     /// The part spent by subagents (Claude sidechains, Codex spawned threads).
     public var subagents = TokenCounts()
     public var models: [String: TokenCounts] = [:]
-    /// Weighted tokens per hour since 1970, for limit windows and the current rate.
+    // Sparse minute buckets. Keep seconds within each bucket so a moving
+    // boundary and a reset in the middle of a minute never count old events.
+    public static let paceInterval: TimeInterval = 15 * 60
+    fileprivate var minutes: [Int: [Int: Double]]?
+    fileprivate var startedAt: Date?
+    fileprivate var observedSince: Date?
+
+    fileprivate mutating func addRecent(weight: Double, at time: Date) {
+        let second = Int(floor(time.timeIntervalSince1970))
+        if minutes == nil { minutes = [:] }
+        minutes![second / 60, default: [:]][second, default: 0] += weight
+    }
+
+    fileprivate func recentWeight(since start: Date, now: Date) -> Double {
+        guard let minutes else { return 0 }
+        let lower = Int(floor(start.timeIntervalSince1970))
+        let upper = Int(floor(now.timeIntervalSince1970))
+        var weight = 0.0
+        for (minute, seconds) in minutes where minute >= lower / 60 && minute <= upper / 60 {
+            for (second, value) in seconds where second >= lower && second <= upper {
+                weight += value
+            }
+        }
+        return weight
+    }
+
+    /// Weighted tokens per hour since 1970, retained for long quota windows.
     public var hours: [Int: Double] = [:]
     public var first: Date?
     public var last: Date?
@@ -80,6 +106,9 @@ public struct SessionTokens: Codable, Sendable, Equatable {
     /// Estimate only the fraction of the first hourly bucket inside the window.
     fileprivate func windowWeight(since start: Date, now: Date) -> Double {
         guard start < now, (last ?? now) >= start, (first ?? start) <= now else { return 0 }
+        if now.timeIntervalSince(start) <= Self.paceInterval, minutes != nil, (observedSince ?? start) <= start {
+            return recentWeight(since: start, now: now)
+        }
         let hour = Int(floor(start.timeIntervalSince1970 / 3600))
         let total = weight(from: start, to: now)
         guard let boundary = hours[hour], boundary > 0 else { return total }
@@ -90,10 +119,14 @@ public struct SessionTokens: Codable, Sendable, Equatable {
         return max(0, total - boundary + boundary * fraction)
     }
 
-    /// Weighted tokens in the last hour, by whole hours: the current one and the part of the previous one.
-    public func rate(now: Date) -> Double {
-        let position = now.timeIntervalSince1970 / 3600, hour = Int(floor(position))
-        return (hours[hour] ?? 0) + (hours[hour - 1] ?? 0) * (1 - (position - Double(hour)))
+    /// Extrapolate the last 15 minutes, or the observed lifetime of a new
+    /// session if shorter. One minute is the smallest reliable denominator.
+    public func rate(now: Date, since reset: Date = .distantPast) -> Double {
+        guard let first, first <= now, now > reset else { return 0 }
+        let start = max(reset, now.addingTimeInterval(-Self.paceInterval),
+                        min(startedAt ?? first, first), observedSince ?? .distantPast)
+        guard start <= now else { return 0 }
+        return recentWeight(since: start, now: now) * 3600 / max(60, now.timeIntervalSince(start))
     }
 }
 
@@ -101,6 +134,7 @@ public struct SessionTokens: Codable, Sendable, Equatable {
 struct TokenFileCursor: Codable, Sendable, Equatable {
     var inode: UInt64
     var offset: Int64
+    var startedAt: Date?
     /// Codex: the thread from `session_meta`, its parent for a subagent, its folder and current model.
     var session: String?
     var parent: String?
@@ -142,6 +176,7 @@ public struct TokenLedger: Codable, Sendable, Equatable {
     /// From when `recent` holds every token read: six hours before a fresh ledger's first scan,
     /// or the first scan after an update that added it.
     public var recentFrom: Date?
+    public private(set) var hasSessionMinutes: Bool?
     public static let recentSpan: TimeInterval = 6 * 3600
     /// Every Claude response counted, by message id, with its day since 1970: Claude Code writes copies of
     /// earlier responses into a transcript again, later in the same file and at the start of a resumed or
@@ -223,13 +258,21 @@ public struct TokenLedger: Codable, Sendable, Equatable {
                 files.append((entry, values.contentModificationDate ?? .distantPast, size, inode, source.provider))
             }
         }
-        // A file that disappeared needs no cursor.
         // A file that disappeared needs no cursor, unless it moved (Codex archives rollouts): the same file under a
         // new path keeps its inode and continues from where it was read.
         var moved: [UInt64: TokenFileCursor] = [:]
         for path in cursors.keys where !present.contains(path) { if let cursor = cursors.removeValue(forKey: path) { moved[cursor.inode] = cursor } }
         for index in files.indices where cursors[files[index].url.path] == nil {
             if let cursor = moved.removeValue(forKey: files[index].inode), cursor.offset <= files[index].size { cursors[files[index].url.path] = cursor }
+        }
+        if hasSessionMinutes != true {
+            // Existing installations already have cursors. Seed only recent
+            // Codex tails once, without touching saved totals or cursor offsets.
+            if !cursors.isEmpty {
+                seedPace(now: now, calendar: calendar, budget: min(maximumBytes, 8_388_608),
+                         deadline: deadline, monotonicNow: monotonicNow)
+            }
+            hasSessionMinutes = true
         }
         files.removeAll { file in cursors[file.url.path].map { $0.inode == file.inode && $0.offset >= file.size } ?? false }
         files.sort { $0.modified > $1.modified }
@@ -256,6 +299,39 @@ public struct TokenLedger: Codable, Sendable, Equatable {
         return report
     }
 
+    private mutating func seedPace(now: Date, calendar: Calendar, budget: Int64, deadline: TimeInterval,
+                                  monotonicNow: () -> TimeInterval) {
+        let cutoff = now.addingTimeInterval(-SessionTokens.paceInterval)
+        var remaining = budget
+        var sample = TokenLedger()
+        var coverage = [String: Date]()
+        for (path, old) in cursors {
+            guard remaining > 0, monotonicNow() < deadline else { break }
+            guard let id = old.parent ?? old.session, old.total != nil, old.offset > 0 else { continue }
+            let key = Self.sessionKey(.codex, id)
+            guard let last = sessions[key]?.last, last >= cutoff else { continue }
+            var info = stat()
+            guard lstat(path, &info) == 0, UInt64(info.st_ino) == old.inode,
+                  info.st_size >= old.offset, Double(info.st_mtimespec.tv_sec) >= cutoff.timeIntervalSince1970 else { continue }
+            let length = min(old.offset, remaining, 2_097_152)
+            var cursor = old
+            cursor.offset = old.offset - length
+            cursor.total = nil
+            cursor.baselinePending = cursor.offset > 0
+            remaining -= length
+            _ = sample.read(URL(fileURLWithPath: path), provider: .codex, cursor: &cursor,
+                            now: now, calendar: calendar, budget: length, deadline: deadline,
+                            monotonicNow: monotonicNow)
+            if let first = sample.sessions[key]?.first {
+                coverage[key] = max(cutoff, old.offset > length ? first : cutoff)
+            }
+        }
+        for key in Array(sessions.keys) where (sessions[key]?.last ?? .distantPast) >= cutoff {
+            sessions[key]?.minutes = sample.sessions[key]?.minutes
+            sessions[key]?.observedSince = coverage[key] ?? now
+        }
+    }
+
     /// Reads complete lines from the cursor on; a partial last line waits for the next scan.
     private mutating func read(_ url: URL, provider: ProviderID, cursor: inout TokenFileCursor, now: Date, calendar: Calendar,
                                budget: Int64, deadline: TimeInterval, monotonicNow: () -> TimeInterval) -> Int64 {
@@ -272,7 +348,7 @@ public struct TokenLedger: Codable, Sendable, Equatable {
         while bytes < budget, monotonicNow() < deadline {
             // Each chunk's Foundation objects are released with it: one pass reads gigabytes.
             let more: Bool = autoreleasepool {
-            guard let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty else { return false }
+            guard let chunk = try? handle.read(upToCount: Int(min(Int64(chunkSize), budget - bytes))), !chunk.isEmpty else { return false }
             bytes += Int64(chunk.count)
             pending.append(chunk)
             var consumed = 0
@@ -424,6 +500,7 @@ public struct TokenLedger: Codable, Sendable, Equatable {
         guard let payload = object["payload"] as? [String: Any] else { return }
         switch object["type"] as? String {
         case "session_meta":
+            cursor.startedAt = date
             cursor.session = payload["id"] as? String ?? cursor.session
             // A thread continued in a new file starts from its earlier file's total: the baseline is that
             // file's last total when it was read, otherwise this file's first one.
@@ -458,13 +535,14 @@ public struct TokenLedger: Codable, Sendable, Equatable {
             let added = reading.total < previous.total ? reading : reading.adding(over: previous)
             cursor.total = reading
             record(added, provider: .codex, session: session, cwd: cursor.cwd ?? "", model: cursor.model ?? "",
-                   subagent: cursor.parent != nil, at: date, now: now, calendar: calendar)
+                   subagent: cursor.parent != nil, at: date, now: now, calendar: calendar,
+                   startedAt: cursor.parent == nil ? cursor.startedAt : nil)
         default: break
         }
     }
 
     public mutating func record(_ counts: TokenCounts, provider: ProviderID, session: String, cwd: String, model: String,
-                         subagent: Bool, at date: Date, now: Date, calendar: Calendar) {
+                         subagent: Bool, at date: Date, now: Date, calendar: Calendar, startedAt: Date? = nil) {
         guard !counts.isEmpty else { return }
         // After the first pass the archive holds the days before the kept window: a response dated
         // there is a copy the window no longer knows, and would overwrite that archived day.
@@ -481,6 +559,10 @@ public struct TokenLedger: Codable, Sendable, Equatable {
         let key = Self.sessionKey(provider, session)
         var value = sessions[key] ?? SessionTokens(provider: provider, sessionID: session, cwd: subagent ? "" : cwd)
         if value.cwd.isEmpty, !subagent { value.cwd = cwd }
+        if let startedAt, startedAt <= date { value.startedAt = min(startedAt, value.startedAt ?? startedAt) }
+        if date >= now.addingTimeInterval(-SessionTokens.paceInterval), date <= now.addingTimeInterval(60) {
+            value.addRecent(weight: counts.weight(provider), at: date)
+        }
         value.total += counts
         if subagent { value.subagents += counts }
         value.models[model.isEmpty ? "?" : model, default: TokenCounts()] += counts
@@ -502,7 +584,14 @@ public struct TokenLedger: Codable, Sendable, Equatable {
             let firstDay = Int(floor(cutoff.timeIntervalSince1970 / 86400)) - 1
             claudeResponses = claudeResponses?.filter { $0.value >= firstDay }
         }
-        for key in sessions.keys { sessions[key]!.hours = sessions[key]!.hours.filter { $0.key >= hourCutoff } }
+        let minuteCutoff = Int(floor((now.timeIntervalSince1970 - SessionTokens.paceInterval) / 60))
+        for key in sessions.keys {
+            sessions[key]!.hours = sessions[key]!.hours.filter { $0.key >= hourCutoff }
+            if let minutes = sessions[key]?.minutes, minutes.keys.contains(where: { $0 < minuteCutoff }) {
+                let kept = minutes.filter { $0.key >= minuteCutoff }
+                sessions[key]?.minutes = kept.isEmpty ? nil : kept
+            }
+        }
     }
     /// Drops days older than the kept window. Call after the archive has taken them, and only after the
     /// first pass: until then a day's files can be spread over several slices.
@@ -533,8 +622,7 @@ public struct TokenLedger: Codable, Sendable, Equatable {
         public func usage(of session: SessionTokens) -> (percent: Double, perHour: Double)? {
             guard session.provider == provider else { return nil }
             let week = session.windowWeight(since: start, now: end)
-            let recent = session.windowWeight(since: max(start, end.addingTimeInterval(-3600)), now: end)
-            return (week * scale, recent * scale)
+            return (week * scale, session.rate(now: end, since: start) * scale)
         }
     }
 

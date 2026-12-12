@@ -176,7 +176,7 @@ final class TokenLedgerTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(ledger.limitPercent(of: ledger.sessions["claude:a"]!, window: week, now: now)), 30, accuracy: 0.001)
         XCTAssertEqual(try XCTUnwrap(ledger.limitPercent(of: ledger.sessions["claude:b"]!, window: week, now: now)), 10, accuracy: 0.001)
         XCTAssertNil(ledger.limitPercent(of: ledger.sessions["claude:a"]!, window: nil, now: now))
-        XCTAssertEqual(ledger.sessions["claude:a"]!.rate(now: now), 1500, accuracy: 1, "300 output tokens at weight 5 in the last hour")
+        XCTAssertEqual(ledger.sessions["claude:a"]!.rate(now: now), 0, accuracy: 1, "The last 15 minutes exclude work an hour ago")
     }
 
     func testSessionSharesExcludePreResetUsageInTheSameHour() throws {
@@ -200,12 +200,12 @@ final class TokenLedgerTests: XCTestCase {
         // contributes 80. The other active session contributes 200.
         let ongoing = try XCTUnwrap(shares["codex:ongoing"])
         XCTAssertEqual(ongoing.percent, 2, accuracy: 0.001)
-        XCTAssertEqual(ongoing.perHour, 1.6, accuracy: 0.001)
+        XCTAssertEqual(ongoing.perHour, 0, accuracy: 0.001)
         let after = try XCTUnwrap(ledger.sessions["codex:after"])
         XCTAssertNil(ledger.limitUsage(of: after, window: week, now: start.addingTimeInterval(604800)))
     }
 
-    func testHourlyPaceIsBoundedByAWindowYoungerThanAnHour() throws {
+    func testPaceExtrapolatesOnlyUsageSinceReset() throws {
         let start = now.addingTimeInterval(-900)
         let week = try QuotaWindow(usedPercent: 4, durationMinutes: 10080, resetsAt: start.addingTimeInterval(604800))
         var ledger = TokenLedger()
@@ -216,7 +216,67 @@ final class TokenLedgerTests: XCTestCase {
         let session = try XCTUnwrap(ledger.sessions["codex:a"])
         let share = try XCTUnwrap(ledger.limitUsage(of: session, window: week, now: now))
         XCTAssertEqual(share.percent, 4, accuracy: 0.001)
-        XCTAssertEqual(share.perHour, 4, accuracy: 0.001)
+        XCTAssertEqual(share.perHour, 16, accuracy: 0.001)
+    }
+
+    func testRollingPaceDropsOldWorkAndScalesShortSessions() throws {
+        var ledger = TokenLedger()
+        func record(_ id: String, _ ago: Double, _ input: Int64) {
+            ledger.record(TokenCounts(input: input), provider: .codex, session: id, cwd: "", model: "",
+                          subagent: false, at: now - ago, now: now, calendar: .current)
+        }
+        record("a", 901, 20_000)
+        record("a", 899, 100)
+        record("a", 450, 200)
+        record("a", 2, 100)
+        record("new", 600, 50)
+        record("new", 1, 50)
+        record("burst", 10, 10)
+        let a = try XCTUnwrap(ledger.sessions["codex:a"])
+        XCTAssertEqual(a.rate(now: now), 1600, accuracy: 0.001)
+        XCTAssertEqual(a.rate(now: now + 2), 1200, accuracy: 0.001)
+        XCTAssertEqual(a.rate(now: now + 901), 0)
+        XCTAssertEqual(a.rate(now: now, since: now - 60), 6000, accuracy: 0.001)
+        let young = try XCTUnwrap(ledger.sessions["codex:new"])
+        XCTAssertEqual(young.rate(now: now), 600, accuracy: 0.001)
+        let burst = try XCTUnwrap(ledger.sessions["codex:burst"])
+        XCTAssertEqual(burst.rate(now: now), 600, accuracy: 0.001)
+        let copy = try JSONDecoder().decode(TokenLedger.self, from: JSONEncoder().encode(ledger))
+        XCTAssertEqual(ledger, copy)
+    }
+
+    func testFirstMinuteAfterResetExcludesEvenSameMinuteEarlierEvents() throws {
+        let start = now - 35
+        var ledger = TokenLedger()
+        for ago in [36.0, 34.0] {
+            ledger.record(TokenCounts(input: 100), provider: .codex, session: "a", cwd: "", model: "",
+                          subagent: false, at: now - ago, now: now, calendar: .current)
+        }
+        let session = try XCTUnwrap(ledger.sessions["codex:a"])
+        XCTAssertEqual(session.rate(now: now, since: start), 6000, accuracy: 0.001)
+    }
+
+    func testOldLedgerSeedsOnlyRecentDeltasAndDoesNotDoubleCount() throws {
+        let file = "codex/example.jsonl"
+        try write(file, [
+            ["type":"session_meta","timestamp":"2026-09-29T18:00:00Z","payload":["id":"migration"]],
+            tokenCount(input: 1000, cached: 0, output: 0, reasoning: 0, time: "2026-09-29T18:15:00Z"),
+            tokenCount(input: 1100, cached: 0, output: 0, reasoning: 0, time: "2026-09-29T19:58:00Z")])
+        try setModified(file, now)
+        var ledger = TokenLedger()
+        _ = ledger.scan(sources: sources, now: now)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(ledger)) as? [String:Any])
+        json.removeValue(forKey: "hasSessionMinutes")
+        var sessions = try XCTUnwrap(json["sessions"] as? [String:[String:Any]])
+        sessions["codex:migration"]?.removeValue(forKey:"minutes")
+        json["sessions"] = sessions
+        var migrated = try JSONDecoder().decode(TokenLedger.self, from: JSONSerialization.data(withJSONObject: json))
+        try write(file, [tokenCount(input: 1150, cached: 0, output: 0, reasoning: 0, time: "2026-09-29T19:59:00Z")], append: true)
+        _ = migrated.scan(sources: sources, now: now)
+        _ = migrated.scan(sources: sources, now: now)
+        let item = try XCTUnwrap(migrated.sessions["codex:migration"])
+        XCTAssertEqual(item.total.input, 1150)
+        XCTAssertEqual(item.rate(now: now), 600, accuracy: 0.001)
     }
 
     func testOldDaysFeedTheArchiveButNotTheSessions() throws {

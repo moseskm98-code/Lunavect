@@ -227,4 +227,25 @@ final class ManualResetIslandTests: XCTestCase {
         state.limits[0].remaining = nil
         XCTAssertNil(state.activePace)
     }
+    @MainActor func testForecastUsesUnroundedActiveRatesAndKeepsGeometry() {
+        let state = IslandState()
+        state.now = end
+        state.limits = [IslandLimit(provider:.codex,week:"92%",fiveHour:"—",remaining:92,resetsAt:end + 86400)]
+        state.summary.rows = [IslandRow(id:"a",title:"A",activity:"Working",phase:.running,provider:.codex,since:nil),
+                              IslandRow(id:"b",title:"B",activity:"Working",phase:.running,provider:.codex,since:nil)]
+        let size = [state.closedSize,state.openSize,state.hostSize]
+        state.shares["a"] = SessionTokenUsage(total:100,share:(3.7,2.7))
+        state.shares["b"] = SessionTokenUsage(total:110,share:(4.1,2.4))
+        XCTAssertNil(state.forecast)
+        state.expanded = true
+        XCTAssertEqual(state.forecast?.compact,"≈18 ч 2 м")
+        state.limits[0].resetsAt = end + 600
+        XCTAssertEqual(state.forecast?.compact,"до сброса")
+        state.shares["b"] = nil
+        XCTAssertNil(state.forecast)
+        XCTAssertNil(IslandForecast.make(remaining: 25, pace: 0, reset: nil, now: end))
+        XCTAssertNil(IslandForecast.make(remaining: 25, pace: 4, reset: end, now: end))
+        XCTAssertNil(IslandForecast.make(remaining: nil, pace: 5, reset: nil, now: end))
+        XCTAssertEqual(size,[state.closedSize,state.openSize,state.hostSize])
+    }
 }

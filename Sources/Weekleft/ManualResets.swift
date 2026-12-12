@@ -119,7 +119,6 @@ struct AutoResetLedger {
     @Published private(set) var balance: ManualResetBalance?
     @Published private(set) var message: String?
     @Published private(set) var nextReminder: Date?
-    @Published private(set) var forecast: String?
     @Published private(set) var uncertain = true
     private let health: CodexHealth
     @Published private(set) var healthIssue: CodexHealthFailure?
@@ -312,7 +311,6 @@ struct AutoResetLedger {
             health.stop()
             balance = nil
             scheduleAutomatic()
-            forecast = nil
             uncertain = true
             reconcile()
             return
@@ -329,7 +327,6 @@ struct AutoResetLedger {
                 if !keys.subtracting(activeIDs).isEmpty { automaticStatus = nil }
                 activeIDs = keys
             }
-            updateForecast(value)
             reconcile()
         } else { uncertain = true }
         tick()
@@ -389,17 +386,6 @@ struct AutoResetLedger {
         if imminent { return "Можно подождать общего сброса. Запасной сгорит позже." }
         if low { return "Осталось меньше 15%. Если лимита не хватит, используйте ручной сброс." }
         return "Сохраните сброс до большой задачи или нехватки лимита."
-    }
-
-    private func updateForecast(_ reading: UsageSnapshot) {
-        guard let weekly = reading.weekly, let due = weekly.resetsAt, let time = reading.fetchedAt,
-              !reading.isStale(window: weekly), weekly.remaining > 0 else { forecast = nil; return }
-        let hours = time.timeIntervalSince(due.addingTimeInterval(-604800)) / 3600
-        guard hours >= 3, weekly.usedPercent >= 2 else { forecast = nil; return }
-        let left = weekly.remaining * hours / weekly.usedPercent
-        forecast = left * 3600 >= due.timeIntervalSince(time)
-            ? "При среднем расходе лимита хватит до планового сброса."
-            : "При среднем расходе хватит примерно на \(max(1, Int(left.rounded()))) ч."
     }
 
     func snooze(minutes: Int) {
