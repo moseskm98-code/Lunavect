@@ -212,11 +212,18 @@ final class ManualResetIslandTests: XCTestCase {
         for id in ["a","b","c","d","e","f"] {
             state.shares[id] = SessionTokenUsage(total: 100, share: (4.4, 1.24))
         }
+        XCTAssertNil(state.activePace, "The closed notch must not display a burn rate")
+        state.expanded = true
         XCTAssertEqual(state.briefRows.count, 2)
         XCTAssertTrue(abs((try XCTUnwrap(state.activePace)) - 3.72) < 0.00001)
         XCTAssertEqual([state.closedSize, state.openSize, state.hostSize], geometry)
         state.summary.rows.append(row("a", .running))
         XCTAssertTrue(abs((try XCTUnwrap(state.activePace)) - 3.72) < 0.00001)
+        state.select(.jobs)
+        XCTAssertTrue(abs((try XCTUnwrap(state.activePace)) - 3.72) < 0.00001)
+        state.expanded = false
+        XCTAssertNil(state.activePace)
+        state.expanded = true
         state.limits[0].remaining = nil
         XCTAssertNil(state.activePace)
     }

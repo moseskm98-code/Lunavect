@@ -235,7 +235,7 @@ struct IslandOutcome: Equatable {
     // Include active sessions beyond the two-row preview. A percentage of
     // Claude's quota cannot be added to a percentage of the Codex quota.
     var activePace: Double? {
-        guard let limit = displayedLimit, limit.remaining != nil else { return nil }
+        guard expanded, let limit = displayedLimit, limit.remaining != nil else { return nil }
         let ids = Set(summary.rows.lazy.filter { $0.provider == limit.provider && $0.phase.isActive }.map(\.id))
         guard !ids.isEmpty else { return nil }
         var sum = 0.0
@@ -391,32 +391,26 @@ struct IslandView: View {
 
     private var quotaEar: some View {
         let pace = state.activePace
-        let compact = !state.expanded && pace != nil
         return Button { navigate(.credits) } label: {
-            HStack(spacing: compact ? 2 : 5) {
+            HStack(spacing: 5) {
                 if let limit = state.displayedLimit {
                     Text(limit.week)
-                        .font(.system(size: compact ? 10 : 12, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
                         .layoutPriority(1)
                 }
                 if let pace {
                     let rate = pace > 0 && pace < 0.05 ? "<" + TokenMonitorView.percent(0.1) : TokenMonitorView.percent(pace)
-                    Text(rate + "/ч").font(.system(size: compact ? 9 : 11, weight: .semibold))
+                    Text(rate + "/ч").font(.system(size: 11, weight: .semibold))
                         .monospacedDigit().foregroundStyle(IslandPalette.blue)
                         .lineLimit(1).minimumScaleFactor(0.72)
                 }
-                if let signal = state.signal, !compact {
+                if let signal = state.signal {
                     Circle().fill(Color(nsColor: signal.color)).frame(width: 6, height: 6)
                 }
             }
-            .padding(.horizontal, state.expanded && pace != nil ? 7 : 0)
-            .frame(width: state.expanded && pace == nil ? IslandLayout.ear : sideWidth, height: state.notch.height)
-            .overlay(alignment: .bottom) {
-                if compact, let signal = state.signal {
-                    Circle().fill(Color(nsColor: signal.color)).frame(width: 4, height: 4).padding(.bottom, 2)
-                }
-            }
+            .padding(.horizontal, pace == nil ? 0 : 7)
+            .frame(width: pace == nil ? IslandLayout.ear : sideWidth, height: state.notch.height)
             .contentShape(Rectangle())
         }
         .buttonStyle(IslandEarStyle(selected: state.page == .credits))
@@ -942,7 +936,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
         store.tokenService.$ledger.dropFirst().map { _ in () }.receive(on: DispatchQueue.main).sink { [weak self] _ in
             guard let self, self.enabled else { return }
             self.usageUpdatedAt = .distantPast
-            self.update()
+            if self.state.expanded { self.update() }
         }.store(in: &subscriptions)
         sessions.$sessions.receive(on: DispatchQueue.main).sink { [weak self] rows in
             self?.rows = rows; self?.update()
@@ -1007,7 +1001,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
             if signal != state.signal { state.signal = signal }
             // Activity labels change much more often than the token ledger.
             let shown = Set(summary.rows.map(\.id))
-            if enabled && (usageIDs != shown || now.timeIntervalSince(usageUpdatedAt) >= 15) {
+            if enabled && state.expanded && (usageIDs != shown || now.timeIntervalSince(usageUpdatedAt) >= 15) {
                 usageIDs = shown
                 usageUpdatedAt = now
                 var usage: [String: SessionTokenUsage] = [:]
@@ -1189,7 +1183,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
         cancelPending()
         if state.page != page {
             state.select(page)
-            update()
+            if state.expanded { update() }
         }
         if !state.expanded { expand() }
         panel?.ignoresMouseEvents = expandedRect?.contains(NSEvent.mouseLocation) != true
@@ -1212,8 +1206,8 @@ final class IslandHostingView: NSHostingView<IslandView> {
 
     private func expand() {
         guard enabled, !state.expanded, let panel else { return }
-        layout()
         state.expanded = true
+        update()
         panel.ignoresMouseEvents = expandedRect?.contains(NSEvent.mouseLocation) != true
         // Mouse events stop while the pointer rests; leaving is also checked on a timer.
         trackTimer?.invalidate()
