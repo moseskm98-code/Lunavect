@@ -244,27 +244,30 @@ public struct TokenLedger: Codable, Sendable, Equatable {
         let deadline = monotonicNow() + maximumSeconds
         if recentFrom == nil { recentFrom = cursors.isEmpty ? now.addingTimeInterval(-Self.recentSpan) : now }
         var files: [(url: URL, modified: Date, size: Int64, inode: UInt64, provider: ProviderID)] = []
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey]
         var present = Set<String>()
+        present.reserveCapacity(cursors.count)
         for source in sources {
-            guard let enumerator = FileManager.default.enumerator(at: source.directory, includingPropertiesForKeys: keys,
+            // lstat supplies identity, type, size and mtime together. Avoid
+            // fetching the same attributes again through Foundation for each URL.
+            guard let enumerator = FileManager.default.enumerator(at: source.directory, includingPropertiesForKeys: [],
                                                                   options: [.skipsHiddenFiles], errorHandler: { _, _ in true }) else { continue }
             while let entry = enumerator.nextObject() as? URL {
-                guard let values = try? entry.resourceValues(forKeys: Set(keys)) else { continue }
-                if values.isSymbolicLink == true { enumerator.skipDescendants(); continue }
-                guard values.isRegularFile == true, entry.pathExtension == "jsonl" else { continue }
+                let path = entry.path
                 var info = stat()
-                guard lstat(entry.path, &info) == 0 else { continue }
-                present.insert(entry.path)
+                guard lstat(path, &info) == 0 else { continue }
+                if info.st_mode & S_IFMT == S_IFLNK { enumerator.skipDescendants(); continue }
+                guard info.st_mode & S_IFMT == S_IFREG, path.hasSuffix(".jsonl") else { continue }
+                present.insert(path)
                 let size = Int64(info.st_size), inode = UInt64(info.st_ino)
-                if let cursor = cursors[entry.path], cursor.inode == inode, cursor.offset >= size {
+                let modified = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)
+                if let cursor = cursors[path], cursor.inode == inode, cursor.offset >= size {
                     // A file quiet for an hour holds only finished responses: their merge state is not needed.
-                    if cursor.seen != nil, now.timeIntervalSince(values.contentModificationDate ?? now) > 3600 {
-                        cursors[entry.path]?.seen = nil; cursors[entry.path]?.order = nil
+                    if cursor.seen != nil, now.timeIntervalSince(modified) > 3600 {
+                        cursors[path]?.seen = nil; cursors[path]?.order = nil
                     }
                     continue
                 }
-                files.append((entry, values.contentModificationDate ?? .distantPast, size, inode, source.provider))
+                files.append((entry, modified, size, inode, source.provider))
             }
         }
         // A file that disappeared needs no cursor, unless it moved (Codex archives rollouts): the same file under a
@@ -296,11 +299,16 @@ public struct TokenLedger: Codable, Sendable, Equatable {
                 cursor.session = previous.session; cursor.parent = previous.parent; cursor.cwd = previous.cwd
                 cursor.model = previous.model; cursor.total = previous.total
             }
+            let readStart = cursor.offset
             let read = read(file.url, provider: file.provider, cursor: &cursor, now: now, calendar: calendar,
                             budget: maximumBytes - report.bytesRead, deadline: deadline, monotonicNow: monotonicNow)
             cursors[file.url.path] = cursor
             report.filesRead += 1; report.bytesRead += read
-            if cursor.offset < file.size { report.complete = false }
+            // Reaching EOF on a partial line is not a backlog. Keep the
+            // cursor at the last newline and retry on the normal scan interval.
+            if read < file.size - readStart {
+                report.complete = false
+            }
         }
         // The first pass read the minutes of its early slices only partly: they count from now on.
         if report.complete { if caughtUp != true { recentFrom = now }; caughtUp = true }
@@ -352,6 +360,9 @@ public struct TokenLedger: Codable, Sendable, Equatable {
         guard descriptor >= 0 else { return 0 }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? handle.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              UInt64(info.st_ino) == cursor.inode else { return 0 }
         do { try handle.seek(toOffset: UInt64(cursor.offset)) } catch { return 0 }
         let markers = provider == .claude ? [Data("\"usage\"".utf8)] : [Data("\"token_count\"".utf8), Data("\"session_meta\"".utf8), Data("\"turn_context\"".utf8), Data("\"usage_limit_exceeded\"".utf8)]
         let chunkSize = 2 * 1024 * 1024, longestLine = 16 * 1024 * 1024

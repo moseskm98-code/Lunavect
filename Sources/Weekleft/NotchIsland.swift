@@ -924,6 +924,35 @@ final class IslandHostingView: NSHostingView<IslandView> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
+/// AppKit reports entry and exit for this rectangle even on a click-through
+/// panel. Do not subscribe to every mouse movement across all applications.
+@MainActor final class IslandHoverTracker: NSResponder {
+    private weak var view: NSView?
+    private var area: NSTrackingArea?
+    var onChange: (() -> Void)?
+
+    func attach(to view: NSView, screenRect: NSRect) {
+        guard let window = view.window else { return }
+        let rect = view.convert(window.convertFromScreen(screenRect), from: nil)
+        if self.view === view, let area, area.rect == rect, view.trackingAreas.contains(area) { return }
+        detach()
+        let next = NSTrackingArea(rect: rect, options: [.activeAlways, .mouseEnteredAndExited, .enabledDuringMouseDrag],
+                                  owner: self, userInfo: nil)
+        self.view = view
+        area = next
+        view.addTrackingArea(next)
+    }
+
+    func detach() {
+        if let area, let view, view.trackingAreas.contains(area) { view.removeTrackingArea(area) }
+        area = nil
+        view = nil
+    }
+
+    override func mouseEntered(with event: NSEvent) { onChange?() }
+    override func mouseExited(with event: NSEvent) { onChange?() }
+}
+
 /// A borderless panel around the camera housing. Closed, it lets every click
 /// through; the pointer resting on it opens the session list, leaving closes it.
 @MainActor final class NotchIslandController {
@@ -942,7 +971,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
     var anchor: NSView? { enabled ? panel?.contentView : nil }
     var showingSessionPanel = false
     private var subscriptions: Set<AnyCancellable> = []
-    private var monitors: [Any] = []
+    private let hover = IslandHoverTracker()
     private var refreshTimer: Timer?
     private var trackTimer: Timer?
     private var pendingTimer: Timer?
@@ -988,7 +1017,16 @@ final class IslandHostingView: NSHostingView<IslandView> {
             if self.state.expanded { self.update() }
         }.store(in: &subscriptions)
         sessions.$sessions.receive(on: DispatchQueue.main).sink { [weak self] rows in
-            self?.rows = rows; self?.update()
+            guard let self else { return }
+            self.rows = rows
+            // Maintain stable ordering only on session changes, not on every
+            // quota tick or tab transition.
+            let ids = rows.map(\.id)
+            let present = Set(ids)
+            self.order.removeAll { !present.contains($0) }
+            var known = Set(self.order)
+            self.order += ids.filter { known.insert($0).inserted }
+            self.update()
         }.store(in: &subscriptions)
         store.$snapshots.combineLatest(store.$preferences.map(\.providers).removeDuplicates())
             .receive(on: DispatchQueue.main).sink { [weak self] _, _ in
@@ -1007,7 +1045,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
         if on {
             usageUpdatedAt = .distantPast
             if panel == nil { makePanel() }
-            installMonitors()
+            hover.onChange = { [weak self] in self?.track() }
             startBridge()
             // Phases expire with time (a stale row turns unknown) without a new store value.
             refreshTimer?.invalidate()
@@ -1017,7 +1055,8 @@ final class IslandHostingView: NSHostingView<IslandView> {
             update()
         } else {
             collapse()
-            removeMonitors()
+            hover.detach()
+            hover.onChange = nil
             server?.stop(); server = nil; prompts = []; steps = [:]
             refreshTimer?.invalidate(); refreshTimer = nil; completionTimer?.invalidate(); completionTimer = nil
             panel?.orderOut(nil)
@@ -1025,15 +1064,12 @@ final class IslandHostingView: NSHostingView<IslandView> {
     }
 
     private func update() {
-        let present = Set(rows.map(\.id))
-        order.removeAll { !present.contains($0) }
-        let known = Set(order)
-        order += rows.map(\.id).filter { !known.contains($0) }
         let now = Date()
         if state.page == .credits { state.now = now }
         if state.hidePrompts != manual.options.privacy { state.hidePrompts = manual.options.privacy }
         let visible = rows.filter { row in
-            row.effectivePhase(now: now) != .ready || (manual.options.showCompleted && now.timeIntervalSince(row.updatedAt) < 30)
+            row.isCurrent(now: now) && (row.effectivePhase(now: now) != .ready ||
+                (manual.options.showCompleted && now.timeIntervalSince(row.updatedAt) < 30))
         }
         completionTimer?.invalidate()
         if enabled, let next = visible.filter({ $0.effectivePhase(now: now) == .ready }).map({ $0.updatedAt.addingTimeInterval(30) }).min() {
@@ -1151,7 +1187,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
 
     private func layout() {
         guard enabled, let panel else { return }
-        guard let screen = NotchGeometry.preferredScreen else { panel.orderOut(nil); return }
+        guard let screen = NotchGeometry.preferredScreen else { hover.detach(); panel.orderOut(nil); return }
         let geometry = NotchGeometry.make(screen)
         self.geometry = geometry; screenTop = screen.frame.maxY
         if state.notch != geometry.notch.size { state.notch = geometry.notch.size }
@@ -1164,7 +1200,13 @@ final class IslandHostingView: NSHostingView<IslandView> {
         // Without a housing an idle island would be a black mark on the menu bar.
         if geometry.hasNotch || state.hasSignal || state.expanded {
             if !panel.isVisible { panel.orderFrontRegardless() }
-        } else { panel.orderOut(nil) }
+            if let view = panel.contentView, let rect = state.expanded ? expandedRect : compactRect {
+                hover.attach(to: view, screenRect: rect)
+            }
+        } else {
+            hover.detach()
+            panel.orderOut(nil)
+        }
     }
 
     /// The closed island in screen coordinates, the area that opens it.
@@ -1179,22 +1221,6 @@ final class IslandHostingView: NSHostingView<IslandView> {
         let size = state.openSize
         let width = size.width + 2 * IslandLayout.expandedFlare
         return CGRect(x: geometry.notch.midX - width / 2, y: screenTop - size.height, width: width, height: size.height)
-    }
-
-    private func installMonitors() {
-        guard monitors.isEmpty else { return }
-        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] _ in
-            MainActor.assumeIsolated { guard let self else { return }; self.track() }
-        }) { monitors.append(global) }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] event in
-            MainActor.assumeIsolated { guard let self else { return }; self.track() }
-            return event
-        }) { monitors.append(local) }
-    }
-    private func removeMonitors() {
-        for monitor in monitors { NSEvent.removeMonitor(monitor) }
-        monitors = []
     }
 
     private func track() {
@@ -1223,7 +1249,13 @@ final class IslandHostingView: NSHostingView<IslandView> {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.pendingTimer = nil
-                if expand { self.expand() } else { self.collapse() }
+                if expand {
+                    guard !self.showingSessionPanel, self.compactRect?.contains(NSEvent.mouseLocation) == true else {
+                        self.panel?.ignoresMouseEvents = true
+                        return
+                    }
+                    self.expand()
+                } else { self.collapse() }
             }
         }
     }

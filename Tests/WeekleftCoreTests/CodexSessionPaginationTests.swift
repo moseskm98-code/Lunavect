@@ -2,6 +2,22 @@ import XCTest
 @testable import WeekleftCore
 
 final class CodexSessionPaginationTests: XCTestCase {
+    func testDecodedCatalogMatchesWireParserForIntegerAndFractionalDates() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var child = row("child", status: "active")
+        child["updatedAt"] = 1_789_200_000.25
+        child["source"] = ["subAgent": ["review": [String: String]()]]
+        child["status"] = ["type": "active", "activeFlags": ["waitingOnUserInput"]]
+        child["path"] = "/fixture/rollout.jsonl"
+        let reply = page([row("parent"), child])
+        let expected = try SessionParser.codex(JSONSerialization.data(withJSONObject: reply), now: now)
+        let result = try SessionProcess.readCodexCatalog(deadline: 12, uptime: { 0 }, clock: { now }) { _, _, _ in reply }
+        XCTAssertEqual(result.sessions, expected)
+        XCTAssertEqual(result.sessions.map(\.updatedAt.timeIntervalSince1970), [1_789_200_000, 1_789_200_000.25])
+        XCTAssertEqual(result.sessions.last?.isCodexSubagent, true)
+        XCTAssertEqual(result.sessions.last?.phase, .input)
+    }
+
     func testActiveSessionAfterFirstHundredIsIncludedAndOpaqueCursorIsForwarded() throws {
         let cursor = "opaque / cursor ? \" second page"
         var requests = 0

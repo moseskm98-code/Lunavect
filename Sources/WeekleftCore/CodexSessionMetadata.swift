@@ -14,9 +14,9 @@ public enum CodexSessionMetadata {
         // A thread's recorded source never changes, so a classification read once
         // is reused. Missing IDs are queried again after a short pause: the
         // thread may be recorded later, and polls run every one to five seconds.
-        let (known, recentlyMissing) = classifications.lookup(ids, home: home, now: now)
-        let unknown = ids.subtracting(known.keys).subtracting(recentlyMissing)
-        var result = Set(known.filter(\.value).keys)
+        let lookup = classifications.lookup(ids, home: home, now: now)
+        let unknown = lookup.unknown
+        var result = lookup.children
         guard !unknown.isEmpty else { return result }
         let sources = values(for: unknown, at: home, queries: ["SELECT source FROM threads WHERE id = ? LIMIT 1"])
         var found: [String: Bool] = [:]
@@ -35,11 +35,21 @@ public enum CodexSessionMetadata {
         private var home: URL??
         private var values: [String: Bool] = [:]
         private var misses: [String: Date] = [:]
-        func lookup(_ ids: Set<String>, home: URL?, now: Date) -> ([String: Bool], Set<String>) {
+        func lookup(_ ids: Set<String>, home: URL?, now: Date) -> (children: Set<String>, unknown: Set<String>) {
             lock.lock(); defer { lock.unlock() }
-            guard self.home == .some(home) else { return ([:], []) }
-            let missing = misses.filter { ids.contains($0.key) && now.timeIntervalSince($0.value) >= 0 && now.timeIntervalSince($0.value) < Self.missRetry }
-            return (values.filter { ids.contains($0.key) }, Set(missing.keys))
+            guard self.home == .some(home) else { return ([], ids) }
+            // Only inspect IDs requested by this poll, not the entire history.
+            var children = Set<String>(), unknown = Set<String>()
+            for id in ids {
+                if let value = values[id] {
+                    if value { children.insert(id) }
+                } else if let missing = misses[id], (0..<Self.missRetry).contains(now.timeIntervalSince(missing)) {
+                    continue
+                } else {
+                    unknown.insert(id)
+                }
+            }
+            return (children, unknown)
         }
         func store(_ found: [String: Bool], missing: Set<String>, home: URL?, now: Date) {
             lock.lock(); defer { lock.unlock() }
@@ -53,14 +63,23 @@ public enum CodexSessionMetadata {
     }
     private static let classifications = Classifications()
     public static func markingSubagents(in rows: [AgentSession], at home: URL? = nil) -> [AgentSession] {
-        let ids = Set(rows.filter { $0.provider == .codex }.map(\.sessionID))
+        let ids = Set(rows.lazy.filter { $0.provider == .codex && $0.isCodexSubagent != true }.map(\.sessionID))
+        guard !ids.isEmpty else { return rows }
         let children = subagentIDs(for: ids, at: home)
         let memories = memoryDirectories(home)
-        return rows.map { row in
-            var row = row
-            if row.provider == .codex, children.contains(row.sessionID) || isInside(row.cwd, memories) { row.isCodexSubagent = true }
-            return row
+        // Sessions often share a project. Reuse its classification within this
+        // poll only, so a changed memories symlink is picked up on the next one.
+        var folders = [String: Bool]()
+        var result = rows
+        for i in rows.indices where rows[i].provider == .codex && rows[i].isCodexSubagent != true {
+            let cwd = rows[i].cwd
+            if !children.contains(rows[i].sessionID) {
+                if folders[cwd] == nil { folders[cwd] = isInside(cwd, memories) }
+                guard folders[cwd] == true else { continue }
+            }
+            result[i].isCodexSubagent = true
         }
+        return result
     }
     /// Codex consolidates its memories with an internal agent that works in
     /// `CODEX_HOME/memories`. The agent reports hook events like a task, but it
@@ -72,7 +91,7 @@ public enum CodexSessionMetadata {
     }
     static func isInside(_ cwd: String, _ directories: [String]) -> Bool {
         guard !cwd.isEmpty else { return false }
-        let path = URL(fileURLWithPath: cwd).standardizedFileURL.path
+        let path = URL(fileURLWithPath: cwd, isDirectory: true).standardizedFileURL.path
         return directories.contains { path == $0 || path.hasPrefix($0 + "/") }
     }
     private static func codexHome(_ home: URL?) -> URL {

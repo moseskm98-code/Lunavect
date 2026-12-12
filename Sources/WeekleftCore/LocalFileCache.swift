@@ -15,7 +15,12 @@ struct LocalFileIdentity: Equatable, Sendable {
     /// Nil for missing files, symbolic links and other non-regular entries.
     init?(path: String) {
         var info = stat()
-        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        guard lstat(path, &info) == 0 else { return nil }
+        self.init(info)
+    }
+
+    init?(_ info: stat) {
+        guard info.st_mode & S_IFMT == S_IFREG else { return nil }
         device = info.st_dev; inode = info.st_ino; size = info.st_size
         modifiedSeconds = info.st_mtimespec.tv_sec; modifiedNanoseconds = info.st_mtimespec.tv_nsec
         changedSeconds = info.st_ctimespec.tv_sec; changedNanoseconds = info.st_ctimespec.tv_nsec
@@ -63,7 +68,8 @@ final class LocalFileCache<Value: Sendable>: @unchecked Sendable {
     func retain(_ paths: [String]) {
         let current = Set(paths)
         lock.lock()
-        entries = entries.filter { current.contains($0.key) }
+        // Avoid copying every cached value when the listing is unchanged.
+        for key in entries.keys where !current.contains(key) { entries.removeValue(forKey: key) }
         lock.unlock()
     }
 }

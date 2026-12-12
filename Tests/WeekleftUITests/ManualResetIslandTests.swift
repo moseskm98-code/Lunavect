@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 import WeekleftCore
 import UserNotifications
@@ -255,15 +256,64 @@ final class ManualResetIslandTests: XCTestCase {
             if phase == .running { item.turnStartedAt = end - 60 }
             return item
         }
-        func row(_ item: AgentSession, _ rate: Double) -> TokenMonitorRow {
-            TokenMonitorRow(id: item.id, provider: item.provider, title: item.title, project: "Demo", model: "m",
-                            tokens: 100, subagentShare: 0, weekPercent: 2, perHour: rate, last: end)
-        }
         let a = session("a", .running), b = session("b", .permission)
         let done = session("done", .ready), other = session("c", .running, .claude)
-        let rows = [row(a, 1.25), row(b, 2.25), row(done, 10), row(other, 50)]
-        XCTAssertEqual(TokenMonitorRow.activeRate(.codex, sessions: [a, b, a, done, other], rows: rows, now: end), 3.5)
-        XCTAssertNil(TokenMonitorRow.activeRate(.codex, sessions: [a, b], rows: [row(a, 1)], now: end))
-        XCTAssertEqual(TokenMonitorRow.activeRate(.codex, sessions: [done, other], rows: rows, now: end), 0)
+        let rates = [a.id: 1.25, b.id: 2.25, done.id: 10, other.id: 50]
+        XCTAssertEqual(TokenMonitorRow.activeRate(.codex, sessions: [a, b, a, done, other], now: end) { rates[$0] }, 3.5)
+        XCTAssertNil(TokenMonitorRow.activeRate(.codex, sessions: [a, b], now: end) { $0 == a.id ? 1 : nil })
+        XCTAssertEqual(TokenMonitorRow.activeRate(.codex, sessions: [done, other], now: end) { rates[$0] }, 0)
+        XCTAssertEqual(TokenMonitorRow.activeRate(.codex, sessions: [a, b], now: end) { $0 == a.id ? 1 : 0 }, 1)
+        XCTAssertNil(TokenMonitorRow.activeRate(.codex, sessions: [a], now: end) { _ in .infinity })
+    }
+
+    func testPartialCreditResponsesPreserveOutstandingReminders() throws {
+        let known = balance([end])
+        let plan = ResetAlarm.plan(known.credits, options: IslandOptions(), snoozes: [:], now: end - 7200)
+        let keys = plan.map(\.key)
+        XCTAssertEqual(keys.count, 1)
+        let partial = try XCTUnwrap(ManualResetBalance(["availableCount": 1, "credits": NSNull()]))
+        XCTAssertFalse(partial.hasCompleteDetails)
+        XCTAssertTrue(ResetAlarm.obsolete(keys, planned: [], balance: partial, connected: true).isEmpty)
+        XCTAssertEqual(ResetAlarm.obsolete(keys, planned: [], balance: partial, connected: false), keys)
+        XCTAssertEqual(ResetAlarm.obsolete(keys + ["other"], planned: [], balance: balance([]), connected: true), keys)
+        XCTAssertTrue(ResetAlarm.obsolete(keys, planned: plan, balance: known, connected: true).isEmpty)
+        XCTAssertEqual(ResetAlarm.obsolete(keys, planned: [], balance: known, connected: true), keys)
+    }
+
+    func testMalformedCreditCannotBlockAnotherAutomaticReset() throws {
+        let rows: [[String:Any]] = [
+            ["id":"  ", "status":"available", "expiresAt":end.timeIntervalSince1970],
+            ["id":"valid", "status":"available", "expiresAt":end.timeIntervalSince1970 + 1]
+        ]
+        XCTAssertNil(ManualResetBalance(["availableCount": 0.1, "credits": rows]))
+        let fresh = try XCTUnwrap(ManualResetBalance(["availableCount": 1, "credits": rows]))
+        XCTAssertEqual(fresh.credits.map(\.id), ["valid"])
+        XCTAssertTrue(fresh.hasCompleteDetails)
+        let bad = try XCTUnwrap(ManualResetBalance(["availableCount": 1, "credits": [
+            ["id":"known", "status":"available", "expiresAt":true] as [String:Any]
+        ]]))
+        XCTAssertFalse(bad.hasCompleteDetails)
+        XCTAssertNil(bad.credits.first?.expiry)
+    }
+
+    @MainActor func testHoverAreaFollowsPanelAndUsesAppKitSelectors() {
+        let window = NSPanel(contentRect: NSRect(x: 150, y: 200, width: 480, height: 608),
+                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.ignoresMouseEvents = true
+        let view = NSView(frame: NSRect(origin: .zero, size: window.frame.size))
+        window.contentView = view
+        let tracker = IslandHoverTracker()
+        XCTAssertTrue(tracker.responds(to: #selector(NSResponder.mouseEntered(with:))))
+        XCTAssertTrue(tracker.responds(to: #selector(NSResponder.mouseExited(with:))))
+        let compact = NSRect(x: 100, y: 578, width: 280, height: 30)
+        for _ in 0..<3 { tracker.attach(to: view, screenRect: window.convertToScreen(compact)) }
+        XCTAssertEqual(view.trackingAreas.filter { $0.owner === tracker }.map(\.rect), [compact])
+        let expanded = NSRect(x: 20, y: 408, width: 440, height: 200)
+        tracker.attach(to: view, screenRect: window.convertToScreen(expanded))
+        XCTAssertEqual(view.trackingAreas.filter { $0.owner === tracker }.map(\.rect), [expanded])
+        tracker.detach()
+        XCTAssertTrue(view.trackingAreas.allSatisfy { $0.owner !== tracker })
     }
 }

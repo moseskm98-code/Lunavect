@@ -18,16 +18,15 @@ struct TokenMonitorRow: Identifiable, Equatable {
     let perHour: Double
     let last: Date
 
-    static func activeRate(_ provider: ProviderID, sessions: [AgentSession], rows: [TokenMonitorRow], now: Date) -> Double? {
+    // The table's time filter must not affect the account total. A long
+    // running session may be quiet for over an hour and still have a known rate.
+    static func activeRate(_ provider: ProviderID, sessions: [AgentSession], now: Date,
+                           rate: (String) -> Double?) -> Double? {
         let ids = Set(sessions.lazy.filter {
             $0.provider == provider && $0.isCurrent(now: now) && $0.effectivePhase(now: now).isActive
         }.map(\.id))
         guard !ids.isEmpty else { return 0 }
-        var rates = [String: Double]()
-        for row in rows where row.provider == provider && row.weekPercent >= 0 {
-            rates[row.id] = row.perHour
-        }
-        return SessionTokenUsage.combinedRate(ids: ids) { rates[$0] }
+        return SessionTokenUsage.combinedRate(ids: ids, rate: rate)
     }
 
     @MainActor static func rows(tokens: TokenService, snapshots: [UsageSnapshot], sessions: [AgentSession], details: ActivityDetails,
@@ -69,7 +68,7 @@ struct TokenMonitorView: View {
                                             now: context.date, onlyRecent: recentOnly).sorted(using: sortOrder)
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 12) {
-                    ForEach(store.providers) { provider in providerTile(provider, rows: rows, now: context.date) }
+                    ForEach(store.providers) { provider in providerTile(provider, now: context.date) }
                 }
                 HStack {
                     Picker(L("Показать"), selection: $recentOnly) {
@@ -89,10 +88,13 @@ struct TokenMonitorView: View {
         }.frame(minWidth: 760, minHeight: 460)
     }
 
-    private func providerTile(_ provider: ProviderID, rows: [TokenMonitorRow], now: Date) -> some View {
+    private func providerTile(_ provider: ProviderID, now: Date) -> some View {
         let snapshot = store.snapshots.first { $0.provider == provider }
         let week = snapshot.flatMap { $0.isStale(window: $0.weekly, now: now) ? nil : $0.weekly }
-        let pace = TokenMonitorRow.activeRate(provider, sessions: sessions.sessions, rows: rows, now: now)
+        let pace = TokenMonitorRow.activeRate(provider, sessions: sessions.sessions, now: now) { id in
+            guard let entry = tokens.ledger.sessions[id], entry.total.total > 0 else { return nil }
+            return tokens.share(of: entry, window: week, now: now)?.perHour
+        }
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 ProviderLogo(id: provider).scaleEffect(0.5).frame(width: 16, height: 16)

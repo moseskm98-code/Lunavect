@@ -36,7 +36,8 @@ import WeekleftCore
         var codexHookTrust: @Sendable (ClientExecutableResolver) async -> CodexProvider.HookTrust = { _ in .unknown }
 
         static func live(directory: URL) -> Self {
-            Self(catalog: { provider, resolver, previous, priorityIDs in
+            let records = SessionHooks.PollReader(directory: directory)
+            return Self(catalog: { provider, resolver, previous, priorityIDs in
                 try Task.checkCancellation()
                 if provider == .codex {
                     let result = try await SessionSources.codexCatalog(resolver: resolver, prioritySessionIDs: priorityIDs)
@@ -48,7 +49,7 @@ import WeekleftCore
                 var events = try await readLocal {
                     let legacy = SessionSources.legacyEvents(catalog: rows, now: now)
                     try Task.checkCancellation()
-                    return CodexSessionMetadata.markingSubagents(in: legacy + SessionHooks.load(at: directory))
+                    return CodexSessionMetadata.markingSubagents(in: legacy + records.read(now: now))
                 }
                 try Task.checkCancellation()
                 if providers.contains(.codex) { events += await CodexActivityReader.shared.events(catalog: rows, now: now) }
@@ -594,7 +595,10 @@ import WeekleftCore
         // subscribers in sync even while a read is pending or repeatedly fails.
         // Do this before coalescing reads; the background timer still has to age
         // the last observation without starting another source operation.
-        publishVisible()
+        let tick = now()
+        if sessions.count != publishedPhases.count || sessions.indices.contains(where: { sessions[$0].effectivePhase(now: tick) != publishedPhases[$0] }) {
+            publishVisible(now: tick)
+        }
         if let eventTask {
             if afterChange { eventsChanged = true }
             return eventTask
@@ -619,24 +623,43 @@ import WeekleftCore
     private func performReadEvents(generation expected: UInt64) async {
         guard isCurrent(expected) else { return }
         guard !providers.isEmpty else { acceptSessions([]); return }
-        let rows = catalog.values.flatMap { $0 }
+        // A hook or catalog update already reads every source. Count it as
+        // the latest poll instead of repeating it at the next timer boundary.
+        // Set the deadline at entry so a slow read never extends the interval.
+        if let timer = localTimer, let polling {
+            let deadline = Date().addingTimeInterval(polling.events)
+            if timer.fireDate < deadline.addingTimeInterval(-0.1) { timer.fireDate = deadline }
+        }
+        let rows = catalog.count == 1 ? (catalog.values.first ?? []) : catalog.values.flatMap { $0 }
         do {
             let events = try await dependencies.events(rows, providers, now())
             guard isCurrent(expected) else { return }
             let date = now()
-            recordHookDiagnostics(events.filter { providers.contains($0.provider) && !internalSessionIDs.contains($0.id) })
-            let currentEvents = suppressResolvedClaudeQuestions(events.filter { providers.contains($0.provider) }, catalog: rows, now: date)
-            // `--all` re-lists finished and dormant background tasks on every poll.
-            // Such history joins the merge only when a hook event names it; otherwise
-            // it is passed through unchanged for completion notices (S-12).
-            let eventIDs = Set(currentEvents.map(\.id))
-            let history = rows.filter { $0.catalogHistory == true && !eventIDs.contains($0.id) }
-            let live = history.isEmpty ? rows : rows.filter { !($0.catalogHistory == true && !eventIDs.contains($0.id)) }
-            var merged = SessionList.merge(catalog: live, events: currentEvents, now: date) + history
+            let enabled = events.allSatisfy { providers.contains($0.provider) }
+                ? events : events.filter { providers.contains($0.provider) }
+            recordHookDiagnostics(enabled)
+            let claude = providers.contains(.claude)
+            let currentEvents = claude ? suppressResolvedClaudeQuestions(enabled, catalog: rows, now: date) : enabled
+            // Retained background history needs a merge only when a hook names
+            // it. Most local catalogs have no such rows.
+            var merged: [AgentSession]
+            if rows.contains(where: { $0.catalogHistory == true }) {
+                let eventIDs = Set(currentEvents.map(\.id))
+                let history = rows.filter { $0.catalogHistory == true && !eventIDs.contains($0.id) }
+                let live = history.isEmpty ? rows : rows.filter { !($0.catalogHistory == true && !eventIDs.contains($0.id)) }
+                merged = SessionList.merge(catalog: live, events: currentEvents, now: date) + history
+            } else {
+                merged = SessionList.merge(catalog: rows, events: currentEvents, now: date)
+            }
             // S-13 / A-02: a client killed mid-turn sends no Stop or SessionEnd.
-            let completeClaude = providers.contains(.claude) && typedIssues[.claude] == nil ? catalog[.claude].map { Set($0.map(\.id)) } : nil
-            merged = SessionList.endingDeadClaudeRuntimes(merged, completeCatalog: completeClaude, stopped: &stoppedRuntimes,
-                                                          isAlive: dependencies.isProcessAlive)
+            if claude {
+                let complete = typedIssues[.claude] == nil ? catalog[.claude].map { Set($0.map(\.id)) } : nil
+                merged = SessionList.endingDeadClaudeRuntimes(merged, completeCatalog: complete, stopped: &stoppedRuntimes,
+                                                              isAlive: dependencies.isProcessAlive)
+            } else {
+                stoppedRuntimes.removeAll()
+                resolvedClaudeQuestions.removeAll()
+            }
             if now().timeIntervalSince(titlesCheckedAt) >= (polling?.titles ?? 15) {
                 let titles = try await dependencies.titles(merged, hiddenIDs, providers)
                 guard isCurrent(expected) else { return }
@@ -658,7 +681,7 @@ import WeekleftCore
                 titlesCheckedAt = now()
             }
             guard isCurrent(expected) else { return }
-            for i in merged.indices where merged[i].provider == .claude {
+            for i in merged.indices where claude && merged[i].provider == .claude {
                 if let title = desktopTitles[merged[i].id] { merged[i].title = title }
             }
             acceptSessions(merged, now: now())
@@ -687,7 +710,7 @@ import WeekleftCore
     /// It is diagnostic only: no connection issue, message or badge.
     private func recordHookDiagnostics(_ events: [AgentSession]) {
         for event in events {
-            guard let fact = event.hookDiagnostic else { continue }
+            guard let fact = event.hookDiagnostic, !internalSessionIDs.contains(event.id) else { continue }
             let key = event.id + ":" + fact.kind.rawValue
             guard fact.at > (reportedHookDiagnostics[key] ?? .distantPast) else { continue }
             reportedHookDiagnostics[key] = fact.at

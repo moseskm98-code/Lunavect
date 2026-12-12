@@ -130,17 +130,26 @@ public struct ManualResetBalance: Codable, Equatable, Sendable {
     }
     public let count: Int
     public let credits: [Credit]
+    /// Only a complete response can prove that a previously scheduled credit has gone.
+    public var hasCompleteDetails: Bool {
+        count == credits.count && credits.allSatisfy {
+            $0.expiry != nil && !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
 
     public init?(_ raw: Any?) {
         guard let object = raw as? [String: Any], let total = object["availableCount"] as? NSNumber,
-              CFGetTypeID(total) != CFBooleanGetTypeID(), total.intValue >= 0 else { return nil }
+              CFGetTypeID(total) != CFBooleanGetTypeID(), total.intValue >= 0,
+              total.doubleValue == Double(total.intValue) else { return nil }
         count = total.intValue
         var seen = Set<String>()
         let rows = object["credits"] as? [[String: Any]] ?? []
         let available: [Credit] = rows.compactMap { row in
             guard row["status"] as? String == "available", let id = row["id"] as? String,
-                  !id.isEmpty, seen.insert(id).inserted else { return nil }
+                  !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  seen.insert(id).inserted else { return nil }
             let expiry = (row["expiresAt"] as? NSNumber).flatMap { value -> Date? in
+                guard CFGetTypeID(value) != CFBooleanGetTypeID() else { return nil }
                 let date = Date(timeIntervalSince1970: value.doubleValue)
                 return UsageDate.isValid(date) ? date : nil
             }

@@ -248,6 +248,18 @@ final class SessionTests: XCTestCase {
         XCTAssertFalse(encoded.contains("SECRET"))
         XCTAssertFalse(encoded.contains("PRIVATE"))
     }
+    func testMergeSortsByEffectivePhaseThenTimeThenIDAndPreservesTies() {
+        func row(_ id: String, _ phase: SessionPhase, _ age: TimeInterval = 0) -> AgentSession {
+            AgentSession(provider: .codex, sessionID: id, title: id, cwd: "/app", phase: phase,
+                         updatedAt: now - age, observedAt: now - age, evidence: .hook)
+        }
+        let rows = [row("stale", .permission, 601), row("b", .running), row("a", .running), row("older", .running, 1)]
+        let events = [row("turn", .running), row("ask", .permission), row("turn", .ready)]
+        let merged = SessionList.merge(catalog: rows, events: events, now: now)
+        XCTAssertEqual(merged.map(\.sessionID), ["ask", "a", "b", "older", "turn", "stale"])
+        XCTAssertEqual(merged.first { $0.sessionID == "turn" }?.phase, .ready)
+    }
+
     func testMergeKeepsTitleAndSeparatesProvidersWithSameID() {
         let catalog = AgentSession(provider: .codex, sessionID: "same", title: "Named task", cwd: "/work", phase: .unknown, updatedAt: now, observedAt: now)
         let hook = AgentSession(provider: .codex, sessionID: "same", title: "work", cwd: "/work", client: .desktop, phase: .running, updatedAt: now, observedAt: now, evidence: .hook)

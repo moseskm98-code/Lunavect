@@ -122,6 +122,65 @@ final class LocalFileCacheTests: XCTestCase {
         XCTAssertEqual(SessionHooks.load(at: root), [])
     }
 
+    func testPollReaderSeesAtomicUpdatesImmediatelyAndRechecksQuietFiles() throws {
+        let reader = SessionHooks.PollReader(directory: root)
+        let start = Date()
+        func capture(_ name: String) throws {
+            let event = Data(#"{"session_id":"fixture","hook_event_name":"\#(name)","cwd":"/sample"}"#.utf8)
+            try SessionHooks.capture(event, provider: .codex, at: root)
+        }
+        try capture("UserPromptSubmit")
+        XCTAssertEqual(reader.read(now: start).map(\.phase), [.running])
+        XCTAssertEqual(reader.read(now: start + 1).map(\.phase), [.running])
+        try capture("Stop")
+        XCTAssertEqual(reader.read(now: start + 1).map(\.phase), [.ready])
+        let file = root.appendingPathComponent("codex-fixture.json")
+        let bytes = try Data(contentsOf: file)
+        try Data().write(to: file)
+        XCTAssertTrue(reader.read(now: start + 12).isEmpty)
+        try bytes.write(to: file)
+        XCTAssertEqual(reader.read(now: start).map(\.phase), [.ready])
+        try FileManager.default.removeItem(at: file)
+        XCTAssertTrue(reader.read(now: start).isEmpty)
+    }
+
+    func testHookRecordReplacedByLinkAndRestored() throws {
+        let event = Data(#"{"session_id":"linked","hook_event_name":"UserPromptSubmit","cwd":"/tmp/project"}"#.utf8)
+        try SessionHooks.capture(event, provider: .codex, at: root)
+        let file = root.appendingPathComponent("codex-linked.json")
+        let original = root.appendingPathComponent("saved-record")
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: file.path)
+        XCTAssertEqual(SessionHooks.load(at: root).map(\.sessionID), ["linked"])
+        try FileManager.default.moveItem(at: file, to: original)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: original)
+        XCTAssertEqual(SessionHooks.load(at: root), [])
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.moveItem(at: original, to: file)
+        XCTAssertEqual(SessionHooks.load(at: root).map(\.sessionID), ["linked"])
+    }
+
+    func testFolderClassificationIsScopedToPollAndProvider() throws {
+        let home = root.resolvingSymlinksInPath()
+        let link = home.appendingPathComponent("memories")
+        let first = home.appendingPathComponent("first"), second = home.appendingPathComponent("second")
+        for dir in [first, second] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        let now = Date()
+        func row(_ id: String, _ path: String, _ provider: ProviderID = .codex) -> AgentSession {
+            AgentSession(provider: provider, sessionID: id, title: "", cwd: path, phase: .running,
+                         updatedAt: now, observedAt: now, evidence: .hook)
+        }
+        let rows = [row("a", first.path), row("b", first.path), row("c", first.path, .claude),
+                    row("d", first.path + "-extra"), row("e", second.path + "/nested")]
+        func children() -> [String] {
+            CodexSessionMetadata.markingSubagents(in: rows, at: home).filter { $0.isCodexSubagent == true }.map(\.sessionID)
+        }
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: first)
+        XCTAssertEqual(children(), ["a", "b"])
+        try FileManager.default.removeItem(at: link)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: second)
+        XCTAssertEqual(children(), ["e"])
+    }
+
     func testDesktopTitleChangeIsReadAfterCaching() throws {
         let workspace = root.appendingPathComponent("account/workspace")
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)

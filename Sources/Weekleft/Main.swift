@@ -120,7 +120,7 @@ enum StatusItemClick {
         popover.delegate = self
         popover.contentSize = NSSize(width: 360, height: 480)
         popover.contentViewController = NSHostingController(
-            rootView: LocalizedRoot(language: environment.language) { [sessions, environment, sessionPanelState, network = store.network,
+            rootView: LocalizedRoot(language: environment.language) { [weak self, sessions, environment, sessionPanelState, network = store.network,
                                                                        panelControls = environment.isPreview ? nil : controls] in
                 SessionsView(
                     store: sessions, panelState: sessionPanelState, updates: environment.updates, network: network,
@@ -421,7 +421,7 @@ enum StatusItemClick {
             settings.title = L("Лимиты и настройки — Lunavect"); settings.isReleasedWhenClosed = false
             settings.delegate = self
             settings.contentMinSize = NSSize(width: 800, height: 580)
-            settings.contentView = NSHostingView(rootView: LocalizedRoot(language: environment.language) { [store, menuBarAppearance, sessions, environment] in
+            settings.contentView = NSHostingView(rootView: LocalizedRoot(language: environment.language) { [weak self, store, menuBarAppearance, sessions, environment] in
                 SettingsView(store: store, menuBarAppearance: menuBarAppearance, sessions: sessions,
                              updates: environment.updates, awake: environment.awake, features: environment.features, language: environment.language,
                              onShowSessions: { [weak self] in self?.backToSessionsFromSettings() },
@@ -476,7 +476,7 @@ enum StatusItemClick {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 420), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = L(mode == .limit ? "Ограничить расход" : "Продолжить позже") + " — Lunavect"
         window.isReleasedWhenClosed = false; window.delegate = self
-        window.contentView = NSHostingView(rootView: LocalizedRoot(language: environment.language) { [controls, store, sessions] in
+        window.contentView = NSHostingView(rootView: LocalizedRoot(language: environment.language) { [weak self, controls, store, sessions] in
             SessionControlView(session: session, mode: mode, controls: controls, store: store,
                                hooksReady: (sessions.hooksInstalled[session.provider] ?? false)
                                    && !(session.provider == .codex && sessions.codexHookTrust == .untrusted),
@@ -493,7 +493,7 @@ enum StatusItemClick {
         if welcomeWindow == nil {
             let welcome = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 620), styleMask: [.titled, .closable], backing: .buffered, defer: false)
             welcome.title = "Lunavect"; welcome.isReleasedWhenClosed = false; welcome.delegate = self
-            welcome.contentView = NSHostingView(rootView: LocalizedRoot(language: environment.language) { [store, sessions, environment] in
+            welcome.contentView = NSHostingView(rootView: LocalizedRoot(language: environment.language) { [weak self, store, sessions, environment] in
                 WelcomeView(store: store, sessions: sessions, onFinish: { [weak self] in
                     WelcomeProgress.complete(defaults: environment.defaults)
                     self?.welcomeWindow?.orderOut(nil); self?.welcomeWindow = nil

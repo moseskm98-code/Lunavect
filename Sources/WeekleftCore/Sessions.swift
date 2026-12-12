@@ -263,7 +263,13 @@ public enum SessionParser {
         return text(title, fallback: fallback)
     }
     public static func codex(_ data: Data, now: Date = Date()) throws -> [AgentSession] {
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any], let rows = root["data"] as? [[String: Any]] else { throw SessionError.invalidResponse }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw SessionError.invalidResponse }
+        return try codex(reply: root, now: now)
+    }
+
+    /// The app server reader has already decoded the JSON envelope.
+    static func codex(reply: [String: Any], now: Date) throws -> [AgentSession] {
+        guard let rows = reply["data"] as? [[String: Any]] else { throw SessionError.invalidResponse }
         return rows.compactMap { row in
             guard let id = row["id"] as? String, validID(id) else { return nil }
             let cwd = row["cwd"] as? String ?? ""
@@ -279,7 +285,7 @@ public enum SessionParser {
             let client: SessionClient = row["source"] as? String == "cli" ? .terminal : .unknown
             var session = AgentSession(
                 provider: .codex, sessionID: id, title: codexTitle(row["name"]), cwd: cwd, client: client, phase: phase,
-                updatedAt: (row["updatedAt"] as? Double).map(Date.init(timeIntervalSince1970:)) ?? .distantPast,
+                updatedAt: (row["updatedAt"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) } ?? .distantPast,
                 observedAt: now, runtimeConfirmed: phase != .unknown)
             session.activityPath = row["path"] as? String
             session.isCodexSubagent = codexSubagent(source: row["source"], parentThreadID: row["parentThreadId"]) ? true : nil
@@ -364,12 +370,16 @@ public enum SessionParser {
 }
 public enum SessionList {
     public static func merge(catalog: [AgentSession], events: [AgentSession], now: Date = Date()) -> [AgentSession] {
-        var result = Dictionary(catalog.map { ($0.id, $0) }, uniquingKeysWith: { a, b in a.updatedAt >= b.updatedAt ? a : b })
+        var result = Dictionary(catalog.lazy.map { ($0.id, $0) }, uniquingKeysWith: { a, b in a.updatedAt >= b.updatedAt ? a : b })
         // Lunavect's hook receives every event the status-bar script does, with
         // exact times and background work. That script's whole-second state is a
         // fallback only for a session the hook has stopped reporting.
-        let hookedAt = Dictionary(events.filter { $0.evidence == .hook }.map { ($0.id, $0.observedAt) }, uniquingKeysWith: max)
-        for event in events.sorted(by: { $0.observedAt < $1.observedAt }) where now.timeIntervalSince(event.observedAt) < 86400 {
+        let hookedAt = Dictionary(events.lazy.filter { $0.evidence == .hook }.map { ($0.id, $0.observedAt) }, uniquingKeysWith: max)
+        // AgentSession includes substantial runtime state. Sort small indices while
+        // preserving the input order for events with the same timestamp.
+        for index in events.indices.sorted(by: { events[$0].observedAt < events[$1].observedAt }) {
+            let event = events[index]
+            guard now.timeIntervalSince(event.observedAt) < 86400 else { continue }
             if event.evidence == .legacy, let hooked = hookedAt[event.id], event.observedAt.timeIntervalSince(hooked) < 10 { continue }
             if var row = result[event.id] {
                 if event.isCodexSubagent == true { row.isCodexSubagent = true }
@@ -449,12 +459,13 @@ public enum SessionList {
                 result[event.id] = row
             } else { result[event.id] = event }
         }
-        return result.values.sorted {
-            let a = $0.effectivePhase(now: now).priority, b = $1.effectivePhase(now: now).priority
-            if a != b { return a < b }
-            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
-            return $0.id < $1.id
-        }
+        let list = Array(result.values)
+        let priority = list.map { $0.effectivePhase(now: now).priority }
+        return list.indices.sorted {
+            if priority[$0] != priority[$1] { return priority[$0] < priority[$1] }
+            if list[$0].updatedAt != list[$1].updatedAt { return list[$0].updatedAt > list[$1].updatedAt }
+            return list[$0].id < list[$1].id
+        }.map { list[$0] }
     }
     /// S-13 / A-02: a Claude turn that was working or waiting when its client
     /// died without SessionEnd. Applies only when the complete Claude catalog

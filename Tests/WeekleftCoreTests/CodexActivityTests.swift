@@ -195,6 +195,31 @@ final class CodexActivityTests: XCTestCase {
         XCTAssertEqual(restored.first?.observedAt, now.addingTimeInterval(-10))
     }
 
+    func testMissingJournalIsRecheckedAndRevalidatedOnEachPoll() async throws {
+        let (home, file, row) = try fixture()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let reader = CodexActivityReader(home: home, writerPaths: { _ in [] })
+        let start = try event("task_started", at: now) + Data([10])
+        try start.write(to: file)
+        let first = await reader.events(catalog: [row], now: now)
+        XCTAssertEqual(first.first?.phase, .running)
+        let outside = home.appendingPathComponent("other-test-id.jsonl")
+        try FileManager.default.moveItem(at: file, to: outside)
+        for _ in 0..<3 {
+            let missing = await reader.events(catalog: [row], now: now)
+            XCTAssertTrue(missing.isEmpty)
+        }
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: outside)
+        let link = await reader.events(catalog: [row], now: now)
+        XCTAssertTrue(link.isEmpty)
+        try FileManager.default.removeItem(at: file)
+        try (event("task_complete", at: now - 10, turn: "replacement") + Data([10])).write(to: file)
+        let restored = await reader.events(catalog: [row], now: now)
+        XCTAssertEqual(restored.first?.phase, .ready)
+        XCTAssertEqual(restored.first?.observedAt, now - 10)
+        XCTAssertNil(restored.first?.turnStartedAt)
+    }
+
     func testReplacementDuringWriterProbeCannotRefreshPreviousGeneration() async throws {
         for atomic in [true, false] {
             for size in [1_024, 2_048] {

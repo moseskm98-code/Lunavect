@@ -98,6 +98,33 @@ final class TokenLedgerTests: XCTestCase {
         XCTAssertEqual(codexTotal(second, "t9"), 3300 + 550)
     }
 
+    func testPartialLastLineWaitsForNormalScanAndCountsOnce() throws {
+        let path = "codex/unfinished.jsonl"
+        try write(path, [["type": "session_meta", "payload": ["id": "p"]]])
+        let handle = try FileHandle(forWritingTo: root.appendingPathComponent(path))
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        let event = tokenCount(input: 321, cached: 0, output: 0, reasoning: 0, time: "2026-09-29T19:58:00Z")
+        try handle.write(contentsOf: JSONSerialization.data(withJSONObject: event))
+        var ledger = TokenLedger()
+        let partial = ledger.scan(sources: sources, now: now)
+        XCTAssertTrue(partial.complete)
+        XCTAssertEqual(ledger.caughtUp, true)
+        XCTAssertNil(ledger.sessions["codex:p"])
+        try handle.write(contentsOf: Data([10]))
+        _ = ledger.scan(sources: sources, now: now)
+        XCTAssertEqual(codexTotal(ledger, "p"), 321)
+        XCTAssertEqual(ledger.scan(sources: sources, now: now).filesRead, 0)
+    }
+
+    func testReadBudgetStillRequiresAnotherPass() throws {
+        try write("codex/limited.jsonl", [["type": "session_meta", "payload": ["id": "limited"]]])
+        var ledger = TokenLedger()
+        XCTAssertFalse(ledger.scan(sources: sources, now: now, maximumBytes: 5).complete)
+        XCTAssertFalse(ledger.caughtUp == true)
+        XCTAssertTrue(ledger.scan(sources: sources, now: now).complete)
+    }
+
     func testAResetCodexTotalCountsWhatWasSpentAfterIt() throws {
         try write("codex/2026/09/29/rollout-r.jsonl", [["type": "session_meta", "payload": ["id": "tr", "cwd": "/Users/u/capsule"]],
             tokenCount(input: 100, cached: 0, output: 0, reasoning: 0, time: "2026-09-29T10:00:00Z"),

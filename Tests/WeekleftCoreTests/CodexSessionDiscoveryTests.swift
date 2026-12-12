@@ -2,6 +2,22 @@ import XCTest
 @testable import WeekleftCore
 
 final class CodexSessionDiscoveryTests: XCTestCase {
+    func testCustomHomeLinkAndReplacedDateDirectory() throws {
+        let home = try directory(), container = try directory(), outside = try directory()
+        let alias = container.appendingPathComponent("codex")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: home)
+        let id = UUID().uuidString.lowercased()
+        _ = try rollout(home: home, id: id)
+        _ = try rollout(home: outside, id: UUID().uuidString.lowercased())
+        let before = try CodexSessionDiscovery.recentIDs(home: alias, deadline: 12, uptime: { 0 })
+        XCTAssertEqual(before.ids, [id])
+        let month = home.appendingPathComponent("sessions/2026/09")
+        try FileManager.default.removeItem(at: month)
+        try FileManager.default.createSymbolicLink(at: month, withDestinationURL: outside.appendingPathComponent("sessions/2026/09"))
+        let after = try CodexSessionDiscovery.recentIDs(home: alias, deadline: 12, uptime: { 0 })
+        XCTAssertTrue(after.ids.isEmpty)
+    }
+
     func testSegmentedFilenamesDiscoverTheThreadOnceRatherThanTheSegmentID() throws {
         let home = try directory(), id = UUID().uuidString.lowercased()
         let original = try rollout(home: home, id: id)

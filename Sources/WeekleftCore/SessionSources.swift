@@ -186,61 +186,71 @@ enum CodexSessionDiscovery {
                           deadline: TimeInterval? = nil, uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) throws -> Result {
         try Task.checkCancellation()
         let endsAt = deadline ?? uptime() + 0.25
-        let manager = FileManager.default, suppliedRoot = home.appendingPathComponent("sessions")
-        guard manager.fileExists(atPath: suppliedRoot.path) else { return .empty }
-        guard let rootValues = try? suppliedRoot.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-              rootValues.isDirectory == true, rootValues.isSymbolicLink != true else { return Result(ids: [], isComplete: false) }
-        let root = suppliedRoot.resolvingSymlinksInPath().standardizedFileURL
+        // A custom home may itself be a link. Below it, every path component
+        // is either "sessions" or a validated date component. Re-open each
+        // directory without following any links, including replaced parents.
+        let base = open(home.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard base >= 0 else { return Result(ids: [], isComplete: errno == ENOENT) }
+        defer { close(base) }
+        let root = "sessions"
+        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY
+        let calendar = Calendar(identifier: .gregorian)
         var visited = 0, complete = true, ids: [String] = [], seen = Set<String>()
-        func contents(_ directory: URL) throws -> [(URL, URLResourceValues)] {
+        func contents(_ path: String, kind: mode_t) throws -> [(name: String, modified: Date)] {
             try Task.checkCancellation()
             guard uptime() < endsAt, visited < max(0, maximumEntries) else { complete = false; return [] }
-            let freshDirectory = URL(fileURLWithPath: directory.path).standardizedFileURL
-            guard freshDirectory.path == root.path || freshDirectory.path.hasPrefix(root.path + "/"),
-                  freshDirectory.resolvingSymlinksInPath().path == freshDirectory.path,
-                  let values = try? freshDirectory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-                  values.isDirectory == true, values.isSymbolicLink != true else { complete = false; return [] }
-            guard let iterator = manager.enumerator(at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey],
-                                                     options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants], errorHandler: { _, _ in complete = false; return false }) else {
-                complete = false; return []
+            let fd = openat(base, path, flags)
+            guard fd >= 0 else {
+                if path != root || errno != ENOENT { complete = false }
+                return []
             }
-            var entries: [(URL, URLResourceValues)] = []
-            while let file = iterator.nextObject() as? URL {
+            guard let stream = fdopendir(fd) else { close(fd); complete = false; return [] }
+            defer { closedir(stream) }
+            var entries: [(String, Date)] = []
+            while true {
                 try Task.checkCancellation()
-                guard uptime() < endsAt, visited < max(0, maximumEntries) else { complete = false; break }
+                errno = 0
+                guard let entry = readdir(stream) else {
+                    if errno != 0 { complete = false }
+                    break
+                }
+                guard uptime() < endsAt else { complete = false; break }
+                if entry.pointee.d_name.0 == 46 { continue }
+                guard visited < max(0, maximumEntries) else { complete = false; break }
                 visited += 1
-                guard file.standardizedFileURL.path.hasPrefix(root.path + "/"),
-                      let values = try? file.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]),
-                      values.isSymbolicLink != true else { continue }
-                entries.append((file, values))
+                let length = Int(entry.pointee.d_namlen)
+                guard let name = withUnsafeBytes(of: &entry.pointee.d_name, { String(bytes: $0.prefix(length), encoding: .utf8) }) else { continue }
+                var info = stat()
+                guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                      info.st_mode & S_IFMT == kind, info.st_flags & UInt32(UF_HIDDEN) == 0 else { continue }
+                let modified = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)
+                entries.append((name, modified))
             }
             return entries
         }
-        func directories(_ parent: URL, digits: Int, range: ClosedRange<Int>) throws -> [URL] {
-            try contents(parent).compactMap { url, values in
-                let name = url.lastPathComponent
-                guard values.isDirectory == true, name.utf8.count == digits,
-                      name.utf8.allSatisfy({ (48...57).contains($0) }), let number = Int(name), range.contains(number) else { return nil }
-                return url
-            }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+        func directories(_ parent: String, digits: Int, range: ClosedRange<Int>) throws -> [String] {
+            try contents(parent, kind: S_IFDIR).compactMap { name, _ in
+                guard name.utf8.count == digits, name.utf8.allSatisfy({ (48...57).contains($0) }),
+                      let number = Int(name), range.contains(number) else { return nil }
+                return name
+            }.sorted(by: >)
         }
         scan: for year in try directories(root, digits: 4, range: 1970...9999) {
-            for month in try directories(year, digits: 2, range: 1...12) {
-                for day in try directories(month, digits: 2, range: 1...31) {
-                    let parts = DateComponents(year: Int(year.lastPathComponent), month: Int(month.lastPathComponent), day: Int(day.lastPathComponent))
-                    let calendar = Calendar(identifier: .gregorian)
+            for month in try directories(root + "/" + year, digits: 2, range: 1...12) {
+                let parent = root + "/" + year + "/" + month
+                for day in try directories(parent, digits: 2, range: 1...31) {
+                    let parts = DateComponents(year: Int(year), month: Int(month), day: Int(day))
                     guard let date = calendar.date(from: parts), calendar.dateComponents([.year, .month, .day], from: date) == parts else { continue }
-                    let entries = try contents(day).sorted {
-                        let left = $0.1.contentModificationDate ?? .distantPast, right = $1.1.contentModificationDate ?? .distantPast
-                        return left == right ? $0.0.lastPathComponent > $1.0.lastPathComponent : left > right
+                    let entries = try contents(parent + "/" + day, kind: S_IFREG).sorted {
+                        $0.modified == $1.modified ? $0.name > $1.name : $0.modified > $1.modified
                     }
-                    for (file, values) in entries where values.isRegularFile == true {
+                    let prefix = "rollout-\(year)-\(month)-\(day)T"
+                    for (name, _) in entries {
                         try Task.checkCancellation()
                         guard uptime() < endsAt else { complete = false; break scan }
-                        let name = file.lastPathComponent
                         guard let match = filename.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
                               let idRange = Range(match.range(at: 4), in: name),
-                              name.hasPrefix("rollout-\(year.lastPathComponent)-\(month.lastPathComponent)-\(day.lastPathComponent)T"),
+                              name.hasPrefix(prefix),
                               let uuid = UUID(uuidString: String(name[idRange])) else { continue }
                         let id = uuid.uuidString.lowercased()
                         guard seen.insert(id).inserted else { continue }
@@ -461,7 +471,7 @@ enum SessionProcess {
                     let reply = try request("thread/read", ["threadId": id, "includeTurns": false], min(discoveryDeadline, uptime() + 1))
                     guard let row = reply["thread"] as? [String: Any], row["id"] as? String == id else { discoveryLimited = true; continue }
                     try ClientResponseContract.validateCodexThreadList(["data": [row]])
-                    let parsed = try SessionParser.codex(JSONSerialization.data(withJSONObject: ["data": [row]]), now: requestedAt)
+                    let parsed = try SessionParser.codex(reply: ["data": [row]], now: requestedAt)
                     guard parsed.count == 1, parsed.first?.sessionID == id else { discoveryLimited = true; continue }
                     append(parsed)
                 } catch is CancellationError { throw CancellationError() }
@@ -482,7 +492,7 @@ enum SessionProcess {
                 let requestedAt = clock()
                 let reply = try request("thread/read", ["threadId": id, "includeTurns": false], min(priorityDeadline, uptime() + 1))
                 guard let row = reply["thread"] as? [String: Any], row["id"] as? String == id else { continue }
-                append(try SessionParser.codex(JSONSerialization.data(withJSONObject: ["data": [row]]), now: requestedAt))
+                append(try SessionParser.codex(reply: ["data": [row]], now: requestedAt))
             } catch is CancellationError { throw CancellationError() }
             catch { try Task.checkCancellation(); continue }
         }
@@ -500,7 +510,7 @@ enum SessionProcess {
             do {
                 let requestedAt = clock()
                 let reply = try request("thread/list", params, deadline)
-                append(try SessionParser.codex(JSONSerialization.data(withJSONObject: reply), now: requestedAt))
+                append(try SessionParser.codex(reply: reply, now: requestedAt))
                 try ClientResponseContract.validateCodexThreadList(reply)
                 pagesRead += 1
                 if reply["nextCursor"] is NSNull { return try result() }

@@ -55,6 +55,19 @@ struct ResetAlarm: Equatable {
         return result.sorted { $0.when < $1.when }
     }
 
+    // A partial response may omit credits or expiries. Preserve their scheduled
+    // notifications until the service confirms consumption or disconnection.
+    static func obsolete(_ pending: [String], planned: [ResetAlarm], balance: ManualResetBalance?, connected: Bool) -> [String] {
+        let wanted = Set(planned.map(\.key))
+        let known = (balance?.credits ?? []).compactMap { credit in
+            credit.expiry == nil ? nil : prefix + token(credit.id) + "."
+        }
+        let complete = !connected || balance?.hasCompleteDetails == true
+        return pending.filter { key in
+            key.hasPrefix(prefix) && !wanted.contains(key) && (complete || known.contains { key.hasPrefix($0) })
+        }
+    }
+
     var request: UNNotificationRequest {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = Self.zone
@@ -98,7 +111,8 @@ struct AutoResetLedger {
     func next(in credits: [ManualResetBalance.Credit], now: Date, retries: [String:Date]) -> (credit: ManualResetBalance.Credit, when: Date)? {
         let done = Set(defaults.stringArray(forKey: completed) ?? [])
         return credits.compactMap { credit -> (credit: ManualResetBalance.Credit, when: Date)? in
-            guard let end = credit.expiry, end > now, !credit.id.isEmpty,
+            guard let end = credit.expiry, end > now,
+                  !credit.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !done.contains(ResetAlarm.token(credit.id)) else { return nil }
             let start = end.addingTimeInterval(-CodexProvider.autoResetLead)
             let when = max(start, retries[credit.id] ?? .distantPast)
@@ -287,10 +301,10 @@ struct AutoResetLedger {
                       app.bundleIdentifier == "com.openai.codex" else { return }
                 self.health.inspect(store, force: self.healthIssue == .missing, event: true)
             }.store(in: &subscribers)
-        store.$snapshots.combineLatest(store.$preferences.map(\.providers).removeDuplicates())
-            .receive(on: RunLoop.main).sink { [weak self] list, providers in
-                guard let self else { return }
-                self.receive(list.first { $0.provider == .codex }, connected: providers.contains(.codex))
+        store.$snapshots.map { $0.first { $0.provider == .codex } }.removeDuplicates()
+            .combineLatest(store.$preferences.map { $0.providers.contains(.codex) }.removeDuplicates())
+            .receive(on: RunLoop.main).sink { [weak self] value, connected in
+                self?.receive(value, connected: connected)
             }.store(in: &subscribers)
         Timer.publish(every: 30, on: .main, in: .common).autoconnect()
             .sink { [weak self] _ in self?.tick() }.store(in: &subscribers)
@@ -309,6 +323,8 @@ struct AutoResetLedger {
         snapshot = connected ? value : nil
         guard connected else {
             health.stop()
+            delayedCheck?.cancel()
+            delayedCheck = nil
             balance = nil
             scheduleAutomatic()
             uncertain = true
@@ -317,18 +333,23 @@ struct AutoResetLedger {
         }
         health.observe(value)
         if let value, value.issue == nil, let fresh = value.manualResets {
-            balance = fresh
-            uncertain = false
+            if balance != fresh { balance = fresh }
+            let complete = fresh.hasCompleteDetails
+            if uncertain != !complete { uncertain = !complete }
             let keys = Set(fresh.credits.map { ResetAlarm.token($0.id) })
-            snoozes = snoozes.filter { keys.contains($0.key) && $0.value > Date() }
-            defaults.set(snoozes, forKey: "island.snoozes")
-            if keys != activeIDs {
+            let now = Date()
+            let kept = snoozes.filter { (!complete || keys.contains($0.key)) && $0.value > now }
+            if kept != snoozes {
+                snoozes = kept
+                defaults.set(snoozes, forKey: "island.snoozes")
+            }
+            if complete && keys != activeIDs {
                 message = nil
                 if !keys.subtracting(activeIDs).isEmpty { automaticStatus = nil }
                 activeIDs = keys
             }
             reconcile()
-        } else { uncertain = true }
+        } else if !uncertain { uncertain = true }
         tick()
     }
 
@@ -436,16 +457,17 @@ struct AutoResetLedger {
         guard !connected || balance != nil else { return }
         let center = UNUserNotificationCenter.current()
         let now = Date()
-        let planned = ResetAlarm.plan(available, options: options, snoozes: snoozes, now: now)
-        let wanted = Set(planned.map(\.key))
+        let planned = Array(ResetAlarm.plan(available, options: options, snoozes: snoozes, now: now).prefix(55))
         let existing = await center.pendingNotificationRequests().filter { $0.identifier.hasPrefix(ResetAlarm.prefix) }
         guard !needsSync else { return }
-        let obsolete = existing.map(\.identifier).filter { !wanted.contains($0) }
+        let obsolete = ResetAlarm.obsolete(existing.map(\.identifier), planned: planned, balance: balance, connected: connected)
         if !obsolete.isEmpty { center.removePendingNotificationRequests(withIdentifiers: obsolete) }
         let delivered = await center.deliveredNotifications().map(\.request.identifier)
         let active = available.map { ResetAlarm.prefix + ResetAlarm.token($0.id) + "." }
         let gone = delivered.filter { key in key.hasPrefix(ResetAlarm.prefix) && !active.contains(where: { key.hasPrefix($0) }) }
-        if !gone.isEmpty { center.removeDeliveredNotifications(withIdentifiers: gone) }
+        if !gone.isEmpty && (!connected || balance?.hasCompleteDetails == true) {
+            center.removeDeliveredNotifications(withIdentifiers: gone)
+        }
         guard !needsSync else { return }
         var status = await center.notificationSettings().authorizationStatus
         if status == .notDetermined && connected && !planned.isEmpty {
@@ -456,7 +478,7 @@ struct AutoResetLedger {
             message = "Разрешите уведомления Lunavect в настройках macOS."
             return
         }
-        for alarm in planned.prefix(55) {
+        for alarm in planned {
             guard !needsSync else { return }
             if let old = existing.first(where: { $0.identifier == alarm.key }),
                let date = (old.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate(), abs(date.timeIntervalSince(alarm.when)) < 1 { continue }
@@ -478,7 +500,10 @@ struct AutoResetLedger {
         }
         let pending = await center.pendingNotificationRequests().filter { $0.identifier.hasPrefix(ResetAlarm.prefix) }
         let dates = pending.compactMap { ($0.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate() }.sorted()
-        nextReminder = dates.first
-        defaults.set(dates, forKey: "island.scheduledDates")
+        guard !needsSync else { return }
+        if nextReminder != dates.first { nextReminder = dates.first }
+        if defaults.array(forKey: "island.scheduledDates") as? [Date] != dates {
+            defaults.set(dates, forKey: "island.scheduledDates")
+        }
     }
 }

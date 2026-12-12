@@ -92,8 +92,7 @@ struct CodexInstallation {
 
     static func problem(_ reading: UsageSnapshot?) -> CodexHealthFailure? {
         guard let reading, reading.issue == nil, reading.weekly != nil || reading.fiveHour != nil || reading.unlimited == true else { return .account }
-        guard let balance = reading.manualResets, balance.credits.count == balance.count,
-              balance.credits.allSatisfy({ $0.expiry != nil }) else { return .details }
+        guard reading.manualResets?.hasCompleteDetails == true else { return .details }
         return nil
     }
 }

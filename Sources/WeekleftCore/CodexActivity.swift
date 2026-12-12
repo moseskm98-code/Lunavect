@@ -150,18 +150,18 @@ public actor CodexActivityReader {
         struct Metadata: Decodable { let id: String; let originator: String? }
     }
     private var cursors: [String: Cursor] = [:]
-    private let root: URL
+    private let rootPrefix: String
     private let writerPaths: @Sendable (Set<String>, String?) -> Set<String>
     /// The executable chosen through ClientExecutableResolver, if any.
     private var executable: String?
     public init(home: URL? = nil) {
         let home = home ?? ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
-        root = home.appendingPathComponent("sessions").resolvingSymlinksInPath()
+        rootPrefix = home.appendingPathComponent("sessions").resolvingSymlinksInPath().path + "/"
         writerPaths = { CodexRuntimeReader.writablePaths($0, executable: $1) }
     }
     init(home: URL, writerPaths: @escaping @Sendable (Set<String>) -> Set<String>) {
-        root = home.appendingPathComponent("sessions").resolvingSymlinksInPath()
+        rootPrefix = home.appendingPathComponent("sessions").resolvingSymlinksInPath().path + "/"
         self.writerPaths = { paths, _ in writerPaths(paths) }
     }
     /// A manually selected Codex installation must also be able to confirm live writers.
@@ -170,7 +170,10 @@ public actor CodexActivityReader {
         guard !Task.isCancelled else { return [] }
         let rows = catalog.filter { $0.provider == .codex }
         let ids = Set(rows.map(\.sessionID))
-        cursors = cursors.filter { ids.contains($0.key) }
+        // Avoid copying every buffered cursor on each unchanged catalog poll.
+        if !cursors.keys.allSatisfy(ids.contains) {
+            cursors = cursors.filter { ids.contains($0.key) }
+        }
         var recoveryBudget = 8_000_000
         var observations: [String: FileMetadata] = [:]
         var events: [AgentSession] = rows.compactMap { row in
@@ -351,12 +354,19 @@ public actor CodexActivityReader {
             FileMetadata(handle) == current && FileMetadata(path: cursor.path) == current
     }
     private func validFile(_ path: String, id: String) -> URL? {
+        // The catalog can retain hundreds of absent journals. Reject them before
+        // allocating URLs or resolving symlinks. Probe again on every poll so a
+        // restored file is detected immediately. Never use this probe to accept a path.
+        if path.utf8.starts(with: rootPrefix.utf8),
+           path.withCString({ strstr($0, "/../") == nil }), FileMetadata(path: path) == nil {
+            return nil
+        }
         let file = URL(fileURLWithPath: path).standardizedFileURL
         let stem = file.deletingPathExtension().lastPathComponent
         let segment = stem.range(of: "-\(id)_", options: .backwards).flatMap {
             UUID(uuidString: String(stem[$0.upperBound...]))
         }
-        guard file.path.hasPrefix(root.path + "/"), file.pathExtension == "jsonl",
+        guard file.path.hasPrefix(rootPrefix), file.pathExtension == "jsonl",
               file.lastPathComponent.hasSuffix("-\(id).jsonl") || segment != nil,
               file.resolvingSymlinksInPath().path == file.path else { return nil }
         return file

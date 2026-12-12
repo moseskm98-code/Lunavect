@@ -501,21 +501,87 @@ public enum SessionHooks {
         }
         try secureWrite(JSONEncoder().encode(record), to: file)
     }
+    /// Our helper publishes by atomic rename. A directory change invalidates
+    /// the entire listing, including removals and newly created records.
+    /// Keep a bounded fallback for external in-place edits or unreliable timestamps.
+    public final class PollReader: @unchecked Sendable {
+        private struct Stamp: Equatable {
+            let device: dev_t
+            let inode: ino_t
+            let modified: Int
+            let modifiedNS: Int
+            let changed: Int
+            let changedNS: Int
+
+            init?(_ directory: URL) {
+                var info = stat()
+                guard lstat(directory.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
+                device = info.st_dev
+                inode = info.st_ino
+                modified = info.st_mtimespec.tv_sec
+                modifiedNS = info.st_mtimespec.tv_nsec
+                changed = info.st_ctimespec.tv_sec
+                changedNS = info.st_ctimespec.tv_nsec
+            }
+        }
+
+        private let directory: URL
+        private let lock = NSLock()
+        private var cached: (stamp: Stamp, time: Date, rows: [AgentSession])?
+
+        public init(directory: URL) { self.directory = directory }
+        public func read(now: Date) -> [AgentSession] {
+            lock.lock()
+            defer { lock.unlock() }
+            let stamp = Stamp(directory)
+            if let cached, stamp == cached.stamp, (0..<10).contains(now.timeIntervalSince(cached.time)) {
+                return cached.rows
+            }
+            let rows = SessionHooks.load(at: directory)
+            // A rename during enumeration must trigger another full pass.
+            if let stamp, stamp == Stamp(directory) { cached = (stamp, now, rows) }
+            else { cached = nil }
+            return rows
+        }
+    }
+
     public static func load(at directory: URL = directory) -> [AgentSession] {
         _ = try? prune(at: directory)
-        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey, .isSymbolicLinkKey])) ?? []
-        let records = files.filter { $0.pathExtension == "json" }
-        // Polled every one to five seconds. Captures replace a record by rename,
-        // so an unchanged identity/size/time means the decoded record is unchanged.
-        loadedRecords.retain(records.map(\.path))
-        return records.compactMap { url in
-            guard let identity = LocalFileIdentity(path: url.path), identity.size < 65536 else { return nil }
-            return loadedRecords.value(for: url.path, identity: identity) {
-                guard let data = try? Data(contentsOf: url), let record = try? JSONDecoder().decode(SessionRecord.self, from: data),
+        // A single directory lookup suffices. Use names and fstatat instead
+        // of constructing file URLs and fetching the same attributes twice.
+        let path = directory.path
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { loadedRecords.retain([]); return [] }
+        defer { close(fd) }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
+        let prefix = path.hasSuffix("/") ? path : path + "/"
+        let now = Date()
+        var paths = [String](), sessions = [AgentSession]()
+        paths.reserveCapacity(names.count)
+        sessions.reserveCapacity(names.count)
+        for name in names where name.hasSuffix(".json") && name != ".json" {
+            var info = stat()
+            guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  let identity = LocalFileIdentity(info), identity.size < 65536 else { continue }
+            let key = prefix + name
+            paths.append(key)
+            let session = loadedRecords.value(for: key, identity: identity, now: now) {
+                // Capture replaces records by rename. Only decode the regular
+                // file we checked, even if a link or FIFO appears mid-poll.
+                let file = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                guard file >= 0 else { return nil }
+                let handle = FileHandle(fileDescriptor: file, closeOnDealloc: false)
+                defer { try? handle.close() }
+                guard fstat(file, &info) == 0, LocalFileIdentity(info) == identity,
+                      let data = try? handle.read(upToCount: 65536), data.count == identity.size,
+                      let record = try? JSONDecoder().decode(SessionRecord.self, from: data),
                       SessionParser.validID(record.session.sessionID) else { return nil }
                 return record.session
             }
+            if let session { sessions.append(session) }
         }
+        loadedRecords.retain(paths)
+        return sessions
     }
     private static let loadedRecords = LocalFileCache<AgentSession>()
     static let corruptMarker = ".corrupt-"

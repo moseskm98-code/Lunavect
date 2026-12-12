@@ -39,13 +39,14 @@ struct ResetFeed: Codable {
               url.user == nil, url.password == nil, url.port == nil else { return nil }
         return url
     }
-    static func date(_ date: Date) -> String {
+    private static let displayFormat: DateFormatter = {
         let format = DateFormatter()
         format.locale = Locale(identifier: "ru_RU")
         format.timeZone = TimeZone(identifier: "Europe/Moscow")
         format.dateFormat = "d MMM, HH:mm"
-        return format.string(from: date)
-    }
+        return format
+    }()
+    static func date(_ date: Date) -> String { displayFormat.string(from: date) }
 }
 
 struct ResetNotice: Equatable {
@@ -393,7 +394,7 @@ enum ResetAPI {
             persist()
         }
         let expired = abs(now.timeIntervalSince(date)) > 900
-        if expired { stale = true }
+        if expired && !stale { stale = true }
         let state = expired ? nil : ResetNotice.make(feed: feed, confirmedID: cache.verifiedID, now: now)
         if notice != state { notice = state }
         updateSummary(at: now)
