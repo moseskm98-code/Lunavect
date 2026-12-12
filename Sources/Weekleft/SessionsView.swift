@@ -850,21 +850,44 @@ extension Notification.Name {
     static let lunavectSessionOpened = Notification.Name("LunavectSessionOpened")
 }
 
-/// A session's tokens for its row: a short share of the week and a tooltip line.
+/// Keep the original hourly estimate until after aggregation. Summing the
+/// already rounded text would systematically lose low-usage sessions.
 struct SessionTokenUsage: Equatable {
-    /// "≈2.4%" once a session has used at least half a percent of the week.
-    var badge: String?
-    var detail: String
-    @MainActor static func make(tokens: TokenService, snapshots: [UsageSnapshot], session: AgentSession, now: Date) -> SessionTokenUsage? {
-        guard let value = tokens.tokens(session.provider, sessionID: session.sessionID), value.total.total > 0 else { return nil }
-        let share = tokens.share(of: value, window: snapshots.first { $0.provider == session.provider }?.weekly, now: now)
-        var parts = [L("Токены: {0}", TokenText.compact(value.total.total))]
-        if let share {
+    let tokenLabel: String
+    let percentLabel: String?
+    let paceLabel: String?
+    let perHour: Double?
+    let detail: String
+    var weekLabel: String? { percentLabel.map { $0 + " недели" } }
+
+    @MainActor static func estimate(_ value: Double) -> String {
+        if value == 0 { return PercentText.format(0) }
+        if value < 0.05 { return "<" + TokenMonitorView.percent(0.1) }
+        return "≈" + TokenMonitorView.percent(value)
+    }
+
+    @MainActor init(total: Int64, share: (percent: Double, perHour: Double)?) {
+        tokenLabel = L("Токены: {0}", TokenText.compact(total))
+        var parts = [tokenLabel]
+        if let share, share.percent.isFinite, share.percent >= 0, share.perHour.isFinite, share.perHour >= 0 {
+            percentLabel = Self.estimate(share.percent)
+            paceLabel = Self.estimate(share.perHour) + "/ч"
+            perHour = share.perHour
             parts.append(L("≈ {0} недели", TokenMonitorView.percent(share.percent)))
             if share.perHour >= 0.05 { parts.append(L("сейчас {0} в час", TokenMonitorView.percent(share.perHour))) }
+        } else {
+            percentLabel = nil
+            paceLabel = nil
+            perHour = nil
         }
-        return SessionTokenUsage(badge: share.flatMap { $0.percent >= 0.5 ? "≈" + TokenMonitorView.percent($0.percent) : nil },
-                                 detail: parts.joined(separator: " · "))
+        detail = parts.joined(separator: " · ")
+    }
+
+    @MainActor static func make(tokens: TokenService, snapshots: [UsageSnapshot], session: AgentSession, now: Date) -> SessionTokenUsage? {
+        guard let value = tokens.tokens(session.provider, sessionID: session.sessionID), value.total.total > 0 else { return nil }
+        let snapshot = snapshots.first { $0.provider == session.provider }
+        let window = snapshot.flatMap { $0.isStale(window: $0.weekly, now: now) ? nil : $0.weekly }
+        return SessionTokenUsage(total: value.total.total, share: tokens.share(of: value, window: window, now: now))
     }
 }
 

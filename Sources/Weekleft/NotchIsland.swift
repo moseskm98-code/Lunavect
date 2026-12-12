@@ -71,6 +71,11 @@ struct IslandRow: Identifiable, Equatable {
     /// The question of the request its card shows: the agent may ask several in turn.
     var step = 0
     var waiting: Bool { phase == .permission || phase == .input }
+    var shortActivity: String {
+        if activity.contains("mcp__cua_repl") { return "Работает с интерфейсом" }
+        if activity.contains("mcp__") { return "Использует инструмент" }
+        return activity
+    }
 }
 
 /// What the island shows: sessions waiting for the owner first, then working
@@ -81,7 +86,8 @@ struct IslandSummary: Equatable {
     var rows: [IslandRow] = []
     var working = 0, waiting = 0, ready = 0
     /// Something for the closed island's ears to show.
-    var hasSignal: Bool { working + waiting + ready > 0 }
+    var failed: Int { rows.filter { $0.phase == .failed }.count }
+    var hasSignal: Bool { working + waiting + ready + failed > 0 }
     static let shownPhases: Set<SessionPhase> = [.permission, .input, .running, .failed, .ready]
 
     static func make(_ sessions: [AgentSession], order: [String] = [], prompts: [PermissionPrompt] = [],
@@ -129,6 +135,8 @@ struct IslandLimit: Equatable, Identifiable {
     let provider: ProviderID
     let week: String
     let fiveHour: String
+    var date: String? = nil
+    var remaining: Double? = nil
 
     static func make(snapshots: [UsageSnapshot], providers: [ProviderID], now: Date = Date()) -> [IslandLimit] {
         var weekly = MenuBarLimitsPreferences(enabled: true); weekly.period = .weekly
@@ -136,15 +144,17 @@ struct IslandLimit: Equatable, Identifiable {
         let five = MenuBarLimitEntry.make(snapshots: snapshots, providers: providers, preferences: short, now: now)
         return MenuBarLimitEntry.make(snapshots: snapshots, providers: providers, preferences: weekly, now: now).map { entry in
             IslandLimit(provider: entry.provider, week: entry.value,
-                        fiveHour: five.first { $0.provider == entry.provider }?.value ?? "—")
+                        fiveHour: five.first { $0.provider == entry.provider }?.value ?? "—", date: entry.resetDate,
+                        remaining: entry.stale ? nil : entry.remaining)
         }
     }
 }
 
 enum IslandLayout {
-    static let ear: CGFloat = 48
+    static let ear: CGFloat = 54
     static let width: CGFloat = 420
-    static let rowHeight: CGFloat = 46
+    static let rowHeight: CGFloat = 50
+    static let usageHeight: CGFloat = 19
     static let limitsHeight: CGFloat = 24
     static let moreHeight: CGFloat = 26
     /// The request line and its buttons under a waiting row.
@@ -199,6 +209,61 @@ struct IslandOutcome: Equatable {
     @Published var expanded = false
     @Published var notch = CGSize(width: 185, height: 32)
     @Published var hasNotch = true
+    @Published var page = IslandPage.summary
+    private(set) var previousTab = IslandPage.jobs
+
+    func select(_ destination: IslandPage) {
+        guard destination != page else { return }
+        if destination == .options { previousTab = page == .jobs ? .jobs : .credits }
+        page = destination
+    }
+
+    // The host window is stationary. Only the visible black surface changes height.
+    var hostSize: CGSize {
+        CGSize(width: max(panelWidth, notch.width + 2 * IslandLayout.ear) + 2 * (IslandLayout.expandedFlare + IslandLayout.margin),
+               height: maxHeight + IslandLayout.margin)
+    }
+    @Published var signal: IslandSignal?
+    @Published var now = Date()
+    @Published var shares: [String: SessionTokenUsage] = [:]
+    @Published var maxHeight: CGFloat = 570
+    @Published var panelWidth: CGFloat = 420
+    var hasSignal: Bool { summary.hasSignal || !limits.isEmpty || signal != nil }
+    var briefRows: [IslandRow] { Array(summary.rows.prefix(2)) }
+    var displayedLimit: IslandLimit? { limits.first { $0.provider == .codex } ?? limits.first }
+
+    // Include active sessions beyond the two-row preview. A percentage of
+    // Claude's quota cannot be added to a percentage of the Codex quota.
+    var activePace: Double? {
+        guard let limit = displayedLimit, limit.remaining != nil else { return nil }
+        let ids = Set(summary.rows.lazy.filter { $0.provider == limit.provider && $0.phase.isActive }.map(\.id))
+        guard !ids.isEmpty else { return nil }
+        var sum = 0.0
+        for id in ids.sorted() {
+            guard let pace = shares[id]?.perHour else { return nil }
+            sum += pace
+        }
+        return sum
+    }
+
+    var closedSize: CGSize {
+        CGSize(width: notch.width + (hasSignal ? IslandLayout.ear * 2 : 0), height: notch.height)
+    }
+    @Published var hidePrompts = false
+    var openSize: CGSize {
+        let body: CGFloat
+        switch page {
+        case .summary:
+            body = CGFloat(max(1, briefRows.count)) * IslandLayout.rowHeight + (signal == nil ? 0 : 32)
+        case .jobs:
+            let prompts: CGFloat = hidePrompts ? 0 : summary.rows.compactMap { row in row.prompt.map { IslandLayout.promptHeight($0, step: row.step) } }.reduce(0, +)
+            let usageHeight = summary.rows.reduce(CGFloat.zero) { $0 + (shares[$1.id] == nil ? 0 : IslandLayout.usageHeight) }
+            body = 42 + CGFloat(max(1, summary.rows.count)) * IslandLayout.rowHeight + usageHeight + prompts + (summary.rows.isEmpty ? 0 : 27)
+        case .credits: body = panelWidth >= 464 ? 348 : 320
+        case .options: body = 582
+        }
+        return CGSize(width: max(panelWidth, notch.width + 2 * IslandLayout.ear), height: min(maxHeight, notch.height + body + 10))
+    }
 }
 
 /// The housing's outline: concave top corners that meet the screen edge and
@@ -227,100 +292,262 @@ struct IslandShape: Shape {
     }
 }
 
+// Keep the ears and the navigation bar still while the new content settles.
+private struct IslandEntrance: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var visible = false
+
+    func body(content: Content) -> some View {
+        content.opacity(visible || reduceMotion ? 1 : 0.68)
+            .onAppear {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.13)) { visible = true }
+            }
+    }
+}
+
+private struct IslandEarStyle: ButtonStyle {
+    let selected: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(selected ? IslandPalette.blue : .white)
+            .background(Capsule().fill(.white.opacity(configuration.isPressed ? 0.2 : selected ? 0.09 : 0))
+                .padding(.vertical, 3))
+    }
+}
+
 struct IslandView: View {
     @ObservedObject var state: IslandState
+    @ObservedObject var manual: ManualResetMonitor
+    @ObservedObject var resets: CodexResets
     var onOpen: (String) -> Void
     var onOpenPanel: () -> Void
     var onAnswer: (UUID, PermissionBridge.Reply) -> Void = { _, _ in }
     var onStep: (UUID, Int) -> Void = { _, _ in }
+    var navigate: (IslandPage) -> Void
+    var close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @Namespace private var selection
 
     var body: some View {
         let expanded = state.expanded
-        let size = expanded ? IslandLayout.expanded(notch: state.notch, summary: state.summary, limits: state.limits.count)
-            : IslandLayout.compact(notch: state.notch, summary: state.summary)
+        let size = expanded ? state.openSize : state.closedSize
         let flare = expanded ? IslandLayout.expandedFlare : IslandLayout.compactFlare
+        let shape = IslandShape(flare: flare, radius: expanded ? 22 : state.hasNotch ? 10 : size.height / 2)
         ZStack(alignment: .top) {
-            IslandShape(flare: flare, radius: expanded ? 22 : state.hasNotch ? 10 : size.height / 2)
-                .fill(Color.black)
-                .shadow(color: .black.opacity(expanded ? 0.4 : 0), radius: 14, y: 6)
-            Group {
-                if expanded { expandedContent.transition(.opacity) } else { compactContent.transition(.opacity) }
-            }.padding(.horizontal, flare)
+            shape.fill(Color.black.opacity(expanded ? 1 - manual.options.transparency : 1))
+                .shadow(color: .black.opacity(expanded ? 0.36 : 0), radius: 12, y: 5)
+            if expanded {
+                content.padding(.horizontal, flare + 12).padding(.top, state.notch.height)
+                    .padding(.bottom, 10)
+                    .frame(width: size.width + 2 * flare, height: size.height, alignment: .top)
+                    .clipShape(shape)
+                    .transition(.opacity)
+            }
         }
-        .frame(width: size.width + 2 * flare, height: size.height)
+        .frame(width: size.width + 2 * flare, height: size.height, alignment: .top)
+        .animation(reduceMotion ? nil : .easeOut(duration: expanded ? 0.16 : 0.12), value: expanded)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .overlay(alignment: .top) { ears.frame(height: state.notch.height) }
         .ignoresSafeArea()
-        .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.82), value: expanded)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: size)
         .environment(\.colorScheme, .dark)
     }
 
-    private var compactContent: some View {
+    private var sideWidth: CGFloat {
+        state.expanded ? max(IslandLayout.ear, (state.openSize.width - state.notch.width) / 2 - 6) : IslandLayout.ear
+    }
+
+    private var ears: some View {
         HStack(spacing: 0) {
-            leftEar.frame(width: IslandLayout.ear)
+            if manual.options.swapped { quotaEar }
+            else { sessionEar.frame(width: sideWidth, alignment: .trailing) }
             Color.clear.frame(width: state.notch.width)
-            rightEar.frame(width: IslandLayout.ear)
-        }
-        .frame(height: state.notch.height)
-        .opacity(state.summary.hasSignal ? 1 : 0)
-        .accessibilityElement(children: .ignore)
+            if manual.options.swapped { sessionEar.frame(width: sideWidth, alignment: .leading) }
+            else { quotaEar }
+        }.opacity(state.hasSignal ? 1 : 0).font(.system(size: 12, weight: .semibold)).monospacedDigit()
     }
-    @ViewBuilder private var leftEar: some View {
-        if state.summary.working > 0 {
-            HStack(spacing: 5) {
-                IslandActivityBars(color: .blue, animated: !reduceMotion)
-                Text(String(state.summary.working)).font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .monospacedDigit().foregroundStyle(.white)
-            }
-        }
-    }
-    @ViewBuilder private var rightEar: some View {
-        if state.summary.waiting > 0 {
-            HStack(spacing: 3) {
-                IslandPulse(color: .orange, animated: !reduceMotion)
-                Text(String(state.summary.waiting)).font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .monospacedDigit().foregroundStyle(Color.orange)
-            }
-        } else if state.summary.ready > 0 {
+
+    private var sessionEar: some View {
+        Button { navigate(.jobs) } label: {
             HStack(spacing: 4) {
-                Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Color.green)
-                Text(String(state.summary.ready)).font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .monospacedDigit().foregroundStyle(.white.opacity(0.85))
+                if state.summary.waiting > 0 {
+                    IslandActivityIcon(waiting: true, animated: !reduceMotion).frame(width: 18, height: 18)
+                    Text(String(state.summary.waiting))
+                } else if state.summary.failed > 0 {
+                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
+                    Text(String(state.summary.failed))
+                } else if state.summary.working > 0 {
+                    IslandActivityIcon(waiting: false, animated: !reduceMotion).frame(width: 13, height: 12)
+                    Text(String(state.summary.working))
+                } else if state.summary.ready > 0 {
+                    Image(systemName: "checkmark").foregroundStyle(.green)
+                    Text(String(state.summary.ready))
+                } else {
+                    Image(systemName: "terminal").foregroundStyle(.secondary)
+                }
+            }.frame(width: IslandLayout.ear, height: state.notch.height).contentShape(Rectangle())
+        }.buttonStyle(IslandEarStyle(selected: state.page == .jobs)).accessibilityLabel("Сессии")
+    }
+
+    private var quotaEar: some View {
+        let pace = state.activePace
+        let compact = !state.expanded && pace != nil
+        return Button { navigate(.credits) } label: {
+            HStack(spacing: compact ? 2 : 5) {
+                if let limit = state.displayedLimit {
+                    Text(limit.week)
+                        .font(.system(size: compact ? 10 : 12, weight: .semibold))
+                        .monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+                        .layoutPriority(1)
+                }
+                if let pace {
+                    let rate = pace > 0 && pace < 0.05 ? "<" + TokenMonitorView.percent(0.1) : TokenMonitorView.percent(pace)
+                    Text(rate + "/ч").font(.system(size: compact ? 9 : 11, weight: .semibold))
+                        .monospacedDigit().foregroundStyle(IslandPalette.blue)
+                        .lineLimit(1).minimumScaleFactor(0.72)
+                }
+                if let signal = state.signal, !compact {
+                    Circle().fill(Color(nsColor: signal.color)).frame(width: 6, height: 6)
+                }
+            }
+            .padding(.horizontal, state.expanded && pace != nil ? 7 : 0)
+            .frame(width: state.expanded && pace == nil ? IslandLayout.ear : sideWidth, height: state.notch.height)
+            .overlay(alignment: .bottom) {
+                if compact, let signal = state.signal {
+                    Circle().fill(Color(nsColor: signal.color)).frame(width: 4, height: 4).padding(.bottom, 2)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(IslandEarStyle(selected: state.page == .credits))
+        .frame(width: sideWidth, alignment: manual.options.swapped ? .trailing : .leading)
+        .accessibilityLabel("Остаток недели и сбросы")
+        .accessibilityValue([state.displayedLimit?.week, pace.map { TokenMonitorView.percent($0) + " в час" }].compactMap { $0 }.joined(separator: ", "))
+    }
+
+    private var content: some View {
+        VStack(spacing: 0) {
+            if state.page != .summary { tabs.frame(height: 42) }
+            VStack(spacing: 0) { pageBody }
+                .modifier(IslandEntrance())
+                .id(state.page)
+        }
+    }
+
+    @ViewBuilder private var pageBody: some View {
+        switch state.page {
+        case .summary:
+            jobs(brief: true)
+            if let signal = state.signal { noticeLine(signal) }
+        case .jobs:
+            ScrollView { jobs(brief: false) }
+        case .credits:
+            ScrollView {
+                IslandCredits(manual: manual, resets: resets, limits: state.limits, now: state.now,
+                              options: { navigate(.options) }, close: close).padding(.horizontal, 4)
+            }
+        case .options:
+            ScrollView {
+                IslandOptionsView(resets: resets, manual: manual).padding(.horizontal, 4)
             }
         }
     }
 
-    private var expandedContent: some View {
-        let rows = state.summary.rows
-        return VStack(alignment: .leading, spacing: 0) {
-            Color.clear.frame(height: state.notch.height + 6)
-            if !state.limits.isEmpty {
-                IslandLimitsLine(limits: state.limits).padding(.horizontal, 12).frame(height: IslandLayout.limitsHeight)
+    private var tabs: some View {
+        HStack(spacing: 8) {
+            Button { navigate(state.page == .options ? state.previousTab : .summary) } label: {
+                Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
+                    .frame(width: 28, height: 28).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel(state.page == .options ? "Назад" : "Краткая сводка")
+            if state.page == .options {
+                Text("Настройки чёлки").font(.system(size: 14, weight: .semibold))
+                Spacer()
+            } else {
+                HStack(spacing: 2) {
+                    tab("Сессии", .jobs, count: state.summary.rows.count)
+                    tab("Сбросы", .credits, count: manual.count)
+                }.padding(2).background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: state.page)
             }
+            Button { navigate(state.page == .options ? state.previousTab : .options) } label: {
+                Image(systemName: state.page == .options ? "checkmark" : "slider.horizontal.3")
+                    .font(.system(size: 14, weight: .medium)).frame(width: 28, height: 28).contentShape(Rectangle())
+                    .foregroundStyle(state.page == .options ? IslandPalette.blue : IslandPalette.muted)
+            }.buttonStyle(.plain).accessibilityLabel(state.page == .options ? "Готово" : "Настройки чёлки")
+        }.padding(.horizontal, 2)
+    }
+
+    private func tab(_ title: String, _ page: IslandPage, count: Int?) -> some View {
+        let selected = state.page == page
+        return Button { navigate(page) } label: {
+            HStack(spacing: 5) {
+                Text(title).font(.system(size: 12, weight: .semibold))
+                if let count, count > 0 {
+                    Text(String(count)).font(.system(size: 11, weight: .medium)).monospacedDigit()
+                        .foregroundStyle(selected ? IslandPalette.blue : IslandPalette.muted)
+                }
+            }.frame(maxWidth: .infinity).frame(height: 26)
+                .foregroundStyle(selected ? Color.white : IslandPalette.muted)
+                .background {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 8).fill(.white.opacity(0.16))
+                            .matchedGeometryEffect(id: "selection", in: selection)
+                    }
+                }
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func noticeLine(_ signal: IslandSignal) -> some View {
+        Button { navigate(.credits) } label: {
+            HStack(spacing: 9) {
+                Image(systemName: signal.symbol).frame(width: 16)
+                Text(signal.title).font(.system(size: CGFloat(manual.options.size - 1), weight: .medium))
+                    .lineLimit(1).minimumScaleFactor(0.84)
+                Spacer(minLength: 2)
+                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+            }.padding(.horizontal, 10).frame(height: 31)
+                .foregroundStyle(Color(nsColor: signal.color))
+                .background(Color(nsColor: signal.color).opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    private func jobs(brief: Bool) -> some View {
+        let rows = brief ? state.briefRows : state.summary.rows
+        return VStack(spacing: 0) {
             if rows.isEmpty {
-                Text(L("Нет сессий, которые работают или ждут вас")).font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.6))
-                    .frame(maxWidth: .infinity).frame(height: IslandLayout.rowHeight)
+                Button { if brief { navigate(.jobs) } else { onOpenPanel() } } label: {
+                    HStack {
+                        Label(brief ? "Нет активных сессий" : "Открыть все сессии", systemImage: "tray").font(.system(size: 12, weight: .medium))
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                    }.foregroundStyle(.secondary).padding(.horizontal, 8).frame(height: IslandLayout.rowHeight).contentShape(Rectangle())
+                }.buttonStyle(.plain)
             } else {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     VStack(spacing: 0) {
-                        ForEach(Array(rows.prefix(IslandLayout.maxRows))) { row in
-                            IslandRowView(row: row, now: context.date, open: { onOpen(row.id) }, answer: onAnswer,
-                                          outcome: row.prompt.flatMap { state.outcomes[$0.id] }, next: onStep)
+                        ForEach(rows) { row in
+                            IslandRowView(row: row, now: context.date,
+                                          open: { if brief { navigate(.jobs) } else { onOpen(row.id) } },
+                                          answer: onAnswer, outcome: row.prompt.flatMap { state.outcomes[$0.id] },
+                                          next: onStep, privacy: manual.options.privacy, fontSize: CGFloat(manual.options.size),
+                                          usage: state.shares[row.id], brief: brief)
                         }
                     }
                 }
             }
-            if rows.count > IslandLayout.maxRows {
+            if !brief && !rows.isEmpty {
                 Button(action: onOpenPanel) {
-                    Text(L("Ещё {0} в панели", String(rows.count - IslandLayout.maxRows)))
-                        .font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.7))
-                        .frame(maxWidth: .infinity).frame(height: IslandLayout.moreHeight).contentShape(Rectangle())
+                    HStack {
+                        Text("Все сессии")
+                        Spacer()
+                        Image(systemName: "arrow.up.right").font(.system(size: 10))
+                    }.font(.system(size: 12, weight: .medium)).foregroundStyle(IslandPalette.blue)
+                        .padding(.horizontal, 10).frame(height: 27).contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
-        }
-        .padding(.horizontal, 8)
+        }.frame(maxWidth: .infinity)
     }
 }
 
@@ -331,11 +558,16 @@ struct IslandRowView: View {
     var answer: (UUID, PermissionBridge.Reply) -> Void = { _, _ in }
     var outcome: IslandOutcome? = nil
     var next: (UUID, Int) -> Void = { _, _ in }
+    var privacy = false
+    var fontSize: CGFloat = 13
+    var usage: SessionTokenUsage?
+    var brief = false
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            if let prompt = row.prompt {
+            if let prompt = row.prompt, !brief && !privacy {
                 if let questions = prompt.questions {
                     IslandQuestionCard(prompt: prompt, questions: questions, step: row.step, outcome: outcome, open: open,
                                        answer: answer, next: { next(prompt.id, $0) })
@@ -369,31 +601,76 @@ struct IslandRowView: View {
     }
     private var header: some View {
         Button(action: open) {
-            HStack(spacing: 10) {
-                Circle().fill(color).frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(row.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
-                    Text(row.activity + " · " + row.provider.title).font(.system(size: 11))
-                        .foregroundStyle(row.waiting ? Color.orange : Color.white.opacity(0.55)).lineLimit(1)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 10) {
+                    Image(systemName: symbol).font(.system(size: 11, weight: .semibold))
+                        .frame(width: 23, height: 23).foregroundStyle(color)
+                        .background(color.opacity(0.15), in: Circle())
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(privacy ? "Сессия " + row.provider.title : row.title).font(.system(size: fontSize, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                        HStack(spacing: 5) {
+                            Text(privacy ? row.phase.title : row.shortActivity + " · " + row.provider.title)
+                                .foregroundStyle(row.waiting ? Color.orange : IslandPalette.muted).lineLimit(1)
+                            if brief, let week = usage?.percentLabel, let pace = usage?.paceLabel {
+                                HStack(spacing: 5) {
+                                    Text("·").foregroundStyle(IslandPalette.muted)
+                                    Text(week).foregroundStyle(.white.opacity(0.84))
+                                    Text("·").foregroundStyle(IslandPalette.muted)
+                                    Text(pace).fontWeight(.semibold).foregroundStyle(IslandPalette.blue)
+                                }.monospacedDigit().fixedSize()
+                            }
+                        }.font(.system(size: max(11, fontSize - 2)))
+                    }
+                    Spacer(minLength: 8)
+                    if let clock {
+                        Text(clock).font(.system(size: 12, weight: .medium)).monospacedDigit()
+                            .foregroundStyle(IslandPalette.muted).fixedSize()
+                    }
+                    Image(systemName: brief ? "chevron.right" : "arrow.up.right")
+                        .font(.system(size: 10, weight: .medium)).foregroundStyle(.white.opacity(hovering ? 0.95 : 0.44))
                 }
-                Spacer(minLength: 8)
-                if let clock {
-                    Text(clock).font(.system(size: 12, weight: .medium)).monospacedDigit().foregroundStyle(.white.opacity(0.6))
+                if let usage, !brief {
+                    HStack(spacing: 7) {
+                        Text(usage.tokenLabel)
+                        if let week = usage.weekLabel, let pace = usage.paceLabel {
+                            Text("·").foregroundStyle(.secondary)
+                            Text(week)
+                            Text("·").foregroundStyle(.secondary)
+                            Text(pace).fontWeight(.semibold).foregroundStyle(IslandPalette.blue)
+                        }
+                    }
+                    .font(.system(size: max(11, fontSize - 1.5), weight: .medium))
+                    .monospacedDigit().foregroundStyle(.white.opacity(0.82))
+                    .lineLimit(1).minimumScaleFactor(0.82)
+                    .padding(.leading, 33)
                 }
             }
-            .padding(.horizontal, 10)
-            .frame(height: IslandLayout.rowHeight)
+            .padding(.horizontal, 8)
+            .frame(height: IslandLayout.rowHeight + (usage == nil || brief ? 0 : IslandLayout.usageHeight))
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(hovering ? 0.09 : 0)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: hovering)
         .onHover { hovering = $0 }
-        .accessibilityLabel(row.title + ", " + row.activity)
+        .accessibilityLabel(privacy ? row.provider.title + ", " + row.phase.title : row.title + ", " + row.activity)
+        .accessibilityValue(brief ? [usage?.percentLabel, usage?.paceLabel].compactMap { $0 }.joined(separator: ", ") : usage?.detail ?? "")
     }
+    private var symbol: String {
+        switch row.phase {
+        case .running: return "waveform"
+        case .permission: return "lock"
+        case .input: return "questionmark"
+        case .failed: return "exclamationmark"
+        case .ready: return "checkmark"
+        default: return "terminal"
+        }
+    }
+
     private var color: Color {
         switch row.phase {
         case .permission, .input: return .orange
-        case .running: return .blue
+        case .running: return IslandPalette.blue
         case .ready: return .green
         case .failed: return .red
         default: return .gray
@@ -539,33 +816,62 @@ struct IslandLimitsLine: View {
     }
 }
 
-/// Three bars that rise and fall while sessions work, drawn at 15 frames a second.
-struct IslandActivityBars: View {
-    var color: Color
-    var animated: Bool
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 15, paused: !animated)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
-            HStack(spacing: 2) {
-                ForEach(0..<3, id: \.self) { index in
-                    Capsule().fill(color).frame(width: 3, height: animated ? 5 + 7 * abs(sin(t * 3 + Double(index) * 0.9)) : 8)
-                }
-            }.frame(height: 12)
-        }
+// Keep the small status indicators in Core Animation. Updating SwiftUI on every
+// display tick forced the entire transparent notch window to participate.
+private struct IslandActivityIcon: NSViewRepresentable {
+    let waiting: Bool
+    let animated: Bool
+    final class Icon: NSView {
+        var mode: Int?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
-}
-
-/// A dot with a fading ring: a session waits for the owner.
-struct IslandPulse: View {
-    var color: Color
-    var animated: Bool
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 20, paused: !animated)) { context in
-            let phase = animated ? context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4 : 1
-            ZStack {
-                Circle().fill(color.opacity(0.5 * (1 - phase))).frame(width: 8 + 10 * phase, height: 8 + 10 * phase)
-                Circle().fill(color).frame(width: 8, height: 8)
-            }.frame(width: 18, height: 18)
+    func makeNSView(context: Context) -> Icon {
+        let view = Icon()
+        view.wantsLayer = true
+        return view
+    }
+    func updateNSView(_ view: Icon, context: Context) {
+        let mode = (waiting ? 2 : 0) + (animated ? 1 : 0)
+        guard view.mode != mode, let parent = view.layer else { return }
+        view.mode = mode
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        parent.sublayers = nil
+        func add(_ frame: CGRect, _ color: NSColor) -> CALayer {
+            let item = CALayer()
+            item.frame = frame
+            item.backgroundColor = color.cgColor
+            item.cornerRadius = frame.width * 0.5
+            parent.addSublayer(item)
+            return item
+        }
+        func loop(_ key: String, _ from: Double, _ to: Double, _ duration: Double, phase: Double = 0) -> CABasicAnimation {
+            let motion = CABasicAnimation(keyPath: key)
+            motion.fromValue = from
+            motion.toValue = to
+            motion.duration = duration
+            motion.timeOffset = phase
+            motion.repeatCount = .infinity
+            motion.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            return motion
+        }
+        if waiting {
+            if animated {
+                let halo = add(CGRect(x: 0, y: 0, width: 18, height: 18), .systemOrange)
+                halo.add(loop("transform.scale", 0.45, 1, 1.4), forKey: "expand")
+                halo.add(loop("opacity", 0.5, 0, 1.4), forKey: "fade")
+            }
+            _ = add(CGRect(x: 5, y: 5, width: 8, height: 8), .systemOrange)
+        } else {
+            for index in 0..<3 {
+                let bar = add(CGRect(x: index * 5, y: animated ? 0 : 2, width: 3, height: animated ? 12 : 8), .systemBlue)
+                if animated {
+                    let motion = loop("transform.scale.y", 0.42, 1, 0.55, phase: Double(index) * 0.27)
+                    motion.autoreverses = true
+                    bar.add(motion, forKey: "rise")
+                }
+            }
         }
     }
 }
@@ -579,9 +885,19 @@ final class IslandHostingView: NSHostingView<IslandView> {
 /// through; the pointer resting on it opens the session list, leaving closes it.
 @MainActor final class NotchIslandController {
     let state = IslandState()
+    let manual: ManualResetMonitor
+    let resets: CodexResets
+    private weak var store: AppStore?
+    private var usageIDs = Set<String>()
+    private var usageUpdatedAt = Date.distantPast
+    private var completionTimer: Timer?
+    private var lastFailure: String?
+    private var lastAnnouncement: String?
     private let onOpen: (String) -> Void
     private let onOpenPanel: () -> Void
     private var panel: NSPanel?
+    var anchor: NSView? { enabled ? panel?.contentView : nil }
+    var showingSessionPanel = false
     private var subscriptions: Set<AnyCancellable> = []
     private var monitors: [Any] = []
     private var refreshTimer: Timer?
@@ -601,19 +917,40 @@ final class IslandHostingView: NSHostingView<IslandView> {
     /// A new request opens the island for a moment without the pointer.
     private var peekUntil: Date?
 
-    init(onOpen: @escaping (String) -> Void, onOpenPanel: @escaping () -> Void) {
+    init(manual: ManualResetMonitor, resets: CodexResets, onOpen: @escaping (String) -> Void, onOpenPanel: @escaping () -> Void) {
+        self.manual = manual
+        self.resets = resets
         self.onOpen = onOpen; self.onOpenPanel = onOpenPanel
     }
 
     func start(sessions: SessionStore, store: AppStore, appearance: MenuBarAppearance) {
+        self.store = store
+        manual.onUrgent = { [weak self] in self?.peek() }
+        manual.$healthIssue.removeDuplicates().combineLatest(manual.$autoApply.removeDuplicates())
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.update() }.store(in: &subscriptions)
+        manual.$options.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
+            self?.update()
+        }.store(in: &subscriptions)
+        resets.$summaryNotice.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] event in
+            guard let self else { return }
+            self.update()
+            if let event, event.kind != .watch, self.lastAnnouncement != event.key {
+                self.lastAnnouncement = event.key
+                if self.manual.options.peek, event.kind == .confirmed { self.peek() }
+            }
+        }.store(in: &subscriptions)
+        store.tokenService.$ledger.dropFirst().map { _ in () }.receive(on: DispatchQueue.main).sink { [weak self] _ in
+            guard let self, self.enabled else { return }
+            self.usageUpdatedAt = .distantPast
+            self.update()
+        }.store(in: &subscriptions)
         sessions.$sessions.receive(on: DispatchQueue.main).sink { [weak self] rows in
             self?.rows = rows; self?.update()
         }.store(in: &subscriptions)
         store.$snapshots.combineLatest(store.$preferences.map(\.providers).removeDuplicates())
-            .receive(on: DispatchQueue.main).sink { [weak self] snapshots, providers in
-                guard let self else { return }
-                let limits = IslandLimit.make(snapshots: snapshots, providers: providers)
-                if limits != self.state.limits { self.state.limits = limits; self.layout() }
+            .receive(on: DispatchQueue.main).sink { [weak self] _, _ in
+                self?.usageUpdatedAt = .distantPast
+                self?.update()
             }.store(in: &subscriptions)
         appearance.$showsNotchIsland.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] on in
             self?.setEnabled(on)
@@ -625,6 +962,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
     private func setEnabled(_ on: Bool) {
         enabled = on
         if on {
+            usageUpdatedAt = .distantPast
             if panel == nil { makePanel() }
             installMonitors()
             startBridge()
@@ -638,7 +976,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
             collapse()
             removeMonitors()
             server?.stop(); server = nil; prompts = []; steps = [:]
-            refreshTimer?.invalidate(); refreshTimer = nil
+            refreshTimer?.invalidate(); refreshTimer = nil; completionTimer?.invalidate(); completionTimer = nil
             panel?.orderOut(nil)
         }
     }
@@ -648,9 +986,43 @@ final class IslandHostingView: NSHostingView<IslandView> {
         order.removeAll { !present.contains($0) }
         let known = Set(order)
         order += rows.map(\.id).filter { !known.contains($0) }
-        let summary = IslandSummary.make(rows, order: order, prompts: prompts, steps: steps)
+        let now = Date()
+        if state.page == .credits { state.now = now }
+        if state.hidePrompts != manual.options.privacy { state.hidePrompts = manual.options.privacy }
+        let visible = rows.filter { row in
+            row.effectivePhase(now: now) != .ready || (manual.options.showCompleted && now.timeIntervalSince(row.updatedAt) < 30)
+        }
+        completionTimer?.invalidate()
+        if enabled, let next = visible.filter({ $0.effectivePhase(now: now) == .ready }).map({ $0.updatedAt.addingTimeInterval(30) }).min() {
+            completionTimer = Timer.scheduledTimer(withTimeInterval: max(0.1, next.timeIntervalSinceNow), repeats: false) { [weak self] _ in
+                Task { @MainActor in self?.update() }
+            }
+        }
+        let summary = IslandSummary.make(visible, order: order, prompts: prompts, steps: steps, now: now)
         if summary != state.summary { state.summary = summary }
+        if let store {
+            let limits = IslandLimit.make(snapshots: store.snapshots, providers: store.providers, now: now)
+            if limits != state.limits { state.limits = limits; usageUpdatedAt = .distantPast }
+            let signal = store.providers.contains(.codex) ? IslandSignal.make(manual: manual, resets: resets, now: now) : nil
+            if signal != state.signal { state.signal = signal }
+            // Activity labels change much more often than the token ledger.
+            let shown = Set(summary.rows.map(\.id))
+            if enabled && (usageIDs != shown || now.timeIntervalSince(usageUpdatedAt) >= 15) {
+                usageIDs = shown
+                usageUpdatedAt = now
+                var usage: [String: SessionTokenUsage] = [:]
+                for row in visible where shown.contains(row.id) {
+                    usage[row.id] = SessionTokenUsage.make(tokens: store.tokenService, snapshots: store.snapshots, session: row, now: now)
+                }
+                if state.shares != usage { state.shares = usage }
+            }
+        }
+        let width: CGFloat = manual.options.size == 15 ? 464 : manual.options.size == 12 ? 388 : 420
+        if state.panelWidth != width { state.panelWidth = width }
         layout()
+        let failure = summary.rows.first { $0.phase == .failed }?.id
+        if let failure, failure != lastFailure, manual.options.peek { peek() }
+        lastFailure = failure
     }
 
     private func makePanel() {
@@ -666,12 +1038,16 @@ final class IslandHostingView: NSHostingView<IslandView> {
         panel.isMovable = false
         panel.animationBehavior = .none
         panel.isReleasedWhenClosed = false
-        let view = IslandView(state: state,
+        let view = IslandView(state: state, manual: manual, resets: resets,
                               onOpen: { [weak self] id in self?.open(rowID: id) },
                               onOpenPanel: { [weak self] in self?.collapse(); self?.onOpenPanel() },
                               onAnswer: { [weak self] id, answer in self?.answer(id, answer) },
-                              onStep: { [weak self] id, step in self?.step(id, to: step) })
-        panel.contentView = IslandHostingView(rootView: view)
+                              onStep: { [weak self] id, step in self?.step(id, to: step) },
+                              navigate: { [weak self] page in self?.navigate(page) },
+                              close: { [weak self] in self?.collapse() })
+        let host = IslandHostingView(rootView: view)
+        host.sizingOptions = []
+        panel.contentView = host
         self.panel = panel
     }
 
@@ -687,7 +1063,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
         guard enabled else { return }
         prompts.append(prompt)
         update()
-        if !state.expanded { expand() }
+        navigate(.jobs)
         peekUntil = Date().addingTimeInterval(8)
     }
     private func ended(_ id: UUID) {
@@ -736,27 +1112,27 @@ final class IslandHostingView: NSHostingView<IslandView> {
         self.geometry = geometry; screenTop = screen.frame.maxY
         if state.notch != geometry.notch.size { state.notch = geometry.notch.size }
         if state.hasNotch != geometry.hasNotch { state.hasNotch = geometry.hasNotch }
-        let open = IslandLayout.expanded(notch: geometry.notch.size, summary: state.summary, limits: state.limits.count)
-        let width = open.width + 2 * IslandLayout.expandedFlare + 2 * IslandLayout.margin
-        let height = open.height + IslandLayout.margin
-        let frame = CGRect(x: geometry.notch.midX - width / 2, y: screenTop - height, width: width, height: height)
+        let cap = max(120, min(590, screen.frame.height * 0.76))
+        if state.maxHeight != cap { state.maxHeight = cap }
+        let size = state.hostSize
+        let frame = CGRect(x: geometry.notch.midX - size.width / 2, y: screenTop - size.height, width: size.width, height: size.height)
         if panel.frame != frame { panel.setFrame(frame, display: true) }
         // Without a housing an idle island would be a black mark on the menu bar.
-        if geometry.hasNotch || state.summary.hasSignal || state.expanded {
+        if geometry.hasNotch || state.hasSignal || state.expanded {
             if !panel.isVisible { panel.orderFrontRegardless() }
         } else { panel.orderOut(nil) }
     }
 
     /// The closed island in screen coordinates, the area that opens it.
     private var compactRect: CGRect? {
-        guard let geometry, geometry.hasNotch || state.summary.hasSignal else { return nil }
-        let size = IslandLayout.compact(notch: geometry.notch.size, summary: state.summary)
+        guard let geometry, geometry.hasNotch || state.hasSignal else { return nil }
+        let size = state.closedSize
         let width = size.width + 2 * IslandLayout.compactFlare
         return CGRect(x: geometry.notch.midX - width / 2, y: screenTop - size.height - 2, width: width, height: size.height + 2)
     }
     private var expandedRect: CGRect? {
         guard let geometry else { return nil }
-        let size = IslandLayout.expanded(notch: geometry.notch.size, summary: state.summary, limits: state.limits.count)
+        let size = state.openSize
         let width = size.width + 2 * IslandLayout.expandedFlare
         return CGRect(x: geometry.notch.midX - width / 2, y: screenTop - size.height, width: width, height: size.height)
     }
@@ -778,15 +1154,22 @@ final class IslandHostingView: NSHostingView<IslandView> {
     }
 
     private func track() {
-        guard enabled else { return }
+        guard enabled, !showingSessionPanel else { return }
         let point = NSEvent.mouseLocation
         if state.expanded {
+            // The transparent part of the stable host must not catch clicks below the island.
+            let inside = expandedRect?.contains(point) == true
+            if panel?.ignoresMouseEvents == inside { panel?.ignoresMouseEvents = !inside }
             if let rect = expandedRect, rect.insetBy(dx: -8, dy: -8).contains(point) { cancelPending(); peekUntil = nil }
             else if let peekUntil, peekUntil > Date() { cancelPending() }
             else { peekUntil = nil; schedule(expand: false, after: 0.25) }
         } else if let rect = compactRect, rect.contains(point) {
-            schedule(expand: true, after: 0.12)
-        } else { cancelPending() }
+            panel?.ignoresMouseEvents = false
+            schedule(expand: true, after: manual.options.delay)
+        } else {
+            if panel?.ignoresMouseEvents == false { panel?.ignoresMouseEvents = true }
+            cancelPending()
+        }
     }
     private func schedule(expand: Bool, after delay: TimeInterval) {
         if pendingTimer != nil && pendingExpand == expand { return }
@@ -802,11 +1185,36 @@ final class IslandHostingView: NSHostingView<IslandView> {
     }
     private func cancelPending() { pendingTimer?.invalidate(); pendingTimer = nil }
 
+    private func navigate(_ page: IslandPage) {
+        cancelPending()
+        if state.page != page {
+            state.select(page)
+            update()
+        }
+        if !state.expanded { expand() }
+        panel?.ignoresMouseEvents = expandedRect?.contains(NSEvent.mouseLocation) != true
+        if page == .credits { manual.tick() }
+        if expandedRect?.contains(NSEvent.mouseLocation) != true { peekUntil = Date().addingTimeInterval(6) }
+    }
+
+    @discardableResult func present(_ page: IslandPage) -> Bool {
+        guard enabled, panel != nil else { return false }
+        navigate(page)
+        peekUntil = Date().addingTimeInterval(12)
+        return true
+    }
+
+    private func peek() {
+        guard enabled, !state.expanded else { return }
+        expand()
+        peekUntil = Date().addingTimeInterval(6)
+    }
+
     private func expand() {
         guard enabled, !state.expanded, let panel else { return }
         layout()
         state.expanded = true
-        panel.ignoresMouseEvents = false
+        panel.ignoresMouseEvents = expandedRect?.contains(NSEvent.mouseLocation) != true
         // Mouse events stop while the pointer rests; leaving is also checked on a timer.
         trackTimer?.invalidate()
         trackTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
@@ -817,9 +1225,10 @@ final class IslandHostingView: NSHostingView<IslandView> {
         cancelPending()
         peekUntil = nil
         trackTimer?.invalidate(); trackTimer = nil
+        panel?.ignoresMouseEvents = true
         guard state.expanded else { return }
         state.expanded = false
-        panel?.ignoresMouseEvents = true
+        state.select(.summary)
         layout()
     }
 }

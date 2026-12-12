@@ -62,6 +62,101 @@ public enum CodexProvider {
         catch is SessionError { throw UsageError.missingCLI }
     }
 
+    // A read-only compatibility probe. Never send a redemption RPC to test support.
+    public static func resetSupportVersion(cliPath: String) throws -> String {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lunavect-schema-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let bytes = try SessionProcess.run(path: cliPath, arguments: ["--version"], timeout: 5)
+        let version = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard version.hasPrefix("codex-cli "), version.count < 90 else { throw UsageError.invalidResponse }
+        _ = try SessionProcess.run(path: cliPath, arguments: ["app-server", "generate-json-schema", "--out", directory.path], timeout: 15)
+        func schema(_ name: String) throws -> [String:Any] {
+            let url = directory.appendingPathComponent(name + ".json")
+            let data = try Data(contentsOf: url)
+            guard let obj = try JSONSerialization.jsonObject(with: data) as? [String:Any] else { throw UsageError.invalidResponse }
+            return obj
+        }
+        let methods = (try schema("ClientRequest")["oneOf"] as? [[String:Any]] ?? []).flatMap { item -> [String] in
+            let props = item["properties"] as? [String:Any]
+            return (props?["method"] as? [String:Any])?["enum"] as? [String] ?? []
+        }
+        let params = try schema("v2/ConsumeAccountRateLimitResetCreditParams")
+        let response = try schema("v2/ConsumeAccountRateLimitResetCreditResponse")
+        let quotas = try schema("v2/GetAccountRateLimitsResponse")
+        guard methods.contains("account/rateLimits/read"), methods.contains("account/rateLimitResetCredit/consume"),
+              let props = params["properties"] as? [String:Any], props["creditId"] != nil, props["idempotencyKey"] != nil,
+              Set(params["required"] as? [String] ?? []).isSubset(of: ["creditId", "idempotencyKey"]),
+              (response["properties"] as? [String:Any])?["outcome"] != nil,
+              (quotas["properties"] as? [String:Any])?["rateLimitResetCredits"] != nil
+        else { throw UsageError.invalidResponse }
+        return String(version.dropFirst("codex-cli ".count))
+    }
+
+    public enum ResetOutcome: String, Sendable {
+        case reset, alreadyRedeemed, nothingToReset, noCredit
+    }
+
+    public static let autoResetLead: TimeInterval = 10 * 60
+
+    public static func isDue(_ credit: ManualResetBalance.Credit, at now: Date) -> Bool {
+        guard let expiry = credit.expiry, !credit.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let left = expiry.timeIntervalSince(now)
+        return left > 0 && left <= autoResetLead
+    }
+
+    // Only the opt-in timer calls this. Ordinary quota reads never redeem a credit.
+    public static func applyExpiringReset(cliPath: String, credit: ManualResetBalance.Credit,
+                                          key: UUID) async throws -> ResetOutcome {
+        try await SessionProcess.detached {
+            guard isDue(credit, at: Date()) else { throw CancellationError() }
+            return try SessionProcess.withProcess(path: cliPath, arguments: ["app-server", "--stdio"], timeout: 22) {
+                _, input, output, deadline in
+                func send(_ payload: [String: Any]) throws {
+                    var bytes = try JSONSerialization.data(withJSONObject: payload)
+                    bytes.append(10)
+                    try Task.checkCancellation()
+                    try SessionProcess.writeCodexInput(bytes, to: input.fileHandleForWriting, until: deadline)
+                }
+                var buffer = Data(), received = 0
+                func call(_ id: Int, _ method: String, _ params: [String: Any]) throws -> [String: Any] {
+                    try send(["id": id, "method": method, "params": params])
+                    while true {
+                        while let newline = buffer.firstIndex(of: 10) {
+                            let line = buffer.prefix(upTo: newline)
+                            buffer.removeSubrange(...newline)
+                            guard let reply = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                                  reply["id"] as? Int == id else { continue }
+                            return try ClientResponseContract.codexResult(reply, capability: id == 1 ? .initialization : .rateLimits)
+                        }
+                        let chunk = try SessionProcess.readChunk(output.fileHandleForReading, until: deadline)
+                        guard !chunk.isEmpty else { throw UsageError.timeout }
+                        received += chunk.count
+                        guard received < 2_000_000 else { throw UsageError.invalidResponse }
+                        buffer.append(chunk)
+                    }
+                }
+                _ = try call(1, "initialize", ["clientInfo": ["name": "weekleft", "version": "0.1.0"]])
+                try send(["method": "initialized"])
+                // Check the exact credit again in the very same CLI process. Never fall back
+                // to a server-selected credit, even when only a count is returned.
+                let fresh = try call(2, "account/rateLimits/read", [:])
+                try ClientResponseContract.validateCodexRateLimits(fresh)
+                guard let balance = ManualResetBalance(fresh["rateLimitResetCredits"]) else { throw UsageError.invalidResponse }
+                guard balance.count > 0 else { return .noCredit }
+                guard balance.credits.contains(credit) else { throw UsageError.invalidResponse }
+                guard isDue(credit, at: Date()) else { throw CancellationError() }
+                let result = try call(3, "account/rateLimitResetCredit/consume",
+                                      ["creditId": credit.id, "idempotencyKey": key.uuidString])
+                guard let raw = result["outcome"] as? String, let outcome = ResetOutcome(rawValue: raw) else {
+                    throw UsageError.invalidResponse
+                }
+                return outcome
+            }
+        }
+    }
+
     /// Whether Codex runs Lunavect's hooks. Codex runs only hooks the user trusted and asks
     /// again when one changes or moves ("Hooks need review"); until then it skips them
     /// silently (live check 30.09: all eight "modified" for two days, no Codex events).

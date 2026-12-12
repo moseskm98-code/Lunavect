@@ -21,9 +21,18 @@ struct WeekleftEntry: TimelineEntry {
 struct WeekleftTimeline: TimelineProvider {
     func placeholder(in context: Context) -> WeekleftEntry { WeekleftEntry(date: .now, state: SharedState()) }
     func entry(at date: Date) -> WeekleftEntry {
+        #if LOCAL_LUNAVECT_WIDGET
+        // The local host has no Developer ID App Group. Its extension can only
+        // read these two exported snapshots, never the session store.
+        guard let home = getpwuid(getuid())?.pointee.pw_dir else { return WeekleftEntry(date: date, state: SharedState()) }
+        let directory = URL(fileURLWithPath: String(cString: home)).appendingPathComponent("Library/Application Support/Weekleft")
+        let state = SnapshotStore.load(from: directory.appendingPathComponent("snapshot.json"))
+        let activity = WidgetActivitySnapshot.load(from: directory.appendingPathComponent("activity.json"))
+        #else
         let state = SnapshotStore.load()
-        LunavectSetWidgetBackgroundEnabled(WidgetBackgroundPolicy.usesPrivateBackground(state.preferences))
         let activity = WidgetActivitySnapshot.load()
+        #endif
+        LunavectSetWidgetBackgroundEnabled(WidgetBackgroundPolicy.usesPrivateBackground(state.preferences))
         return WeekleftEntry(date: date, state: state, activity: activity.history, activityUnavailable: activity.unavailable)
     }
     func getSnapshot(in context: Context, completion: @escaping (WeekleftEntry) -> Void) {

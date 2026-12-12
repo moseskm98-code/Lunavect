@@ -1,6 +1,6 @@
-// Distribution for the official Lunavect releases; local development uses Signing.xcconfig.
+// This fork does not inherit the upstream distribution team.
 #include "Updates.xcconfig"
-DEVELOPMENT_TEAM = 6HB4FY98PU
+#include? "Local.xcconfig"
 CODE_SIGN_STYLE = Automatic
 // macOS-only team-scoped group: no provisioning profile or App ID transfer.
 // Bundle IDs stay unchanged, preserving defaults and existing integrations.

@@ -123,7 +123,35 @@ public struct ModelQuota: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+public struct ManualResetBalance: Codable, Equatable, Sendable {
+    public struct Credit: Codable, Equatable, Identifiable, Sendable {
+        public let id: String
+        public let expiry: Date?
+    }
+    public let count: Int
+    public let credits: [Credit]
+
+    public init?(_ raw: Any?) {
+        guard let object = raw as? [String: Any], let total = object["availableCount"] as? NSNumber,
+              CFGetTypeID(total) != CFBooleanGetTypeID(), total.intValue >= 0 else { return nil }
+        count = total.intValue
+        var seen = Set<String>()
+        let rows = object["credits"] as? [[String: Any]] ?? []
+        let available: [Credit] = rows.compactMap { row in
+            guard row["status"] as? String == "available", let id = row["id"] as? String,
+                  !id.isEmpty, seen.insert(id).inserted else { return nil }
+            let expiry = (row["expiresAt"] as? NSNumber).flatMap { value -> Date? in
+                let date = Date(timeIntervalSince1970: value.doubleValue)
+                return UsageDate.isValid(date) ? date : nil
+            }
+            return Credit(id: id, expiry: expiry)
+        }
+        credits = Array(available.sorted { ($0.expiry ?? .distantFuture) < ($1.expiry ?? .distantFuture) }.prefix(total.intValue))
+    }
+}
+
 public struct UsageSnapshot: Codable, Equatable, Sendable {
+    public var manualResets: ManualResetBalance?
     public var provider: ProviderID
     public var weekly: QuotaWindow?
     public var fiveHour: QuotaWindow?
@@ -139,7 +167,7 @@ public struct UsageSnapshot: Codable, Equatable, Sendable {
         self.provider = provider; self.weekly = weekly; self.fiveHour = fiveHour; self.fetchedAt = fetchedAt; self.source = source; self.issue = issue; self.modelQuotas = modelQuotas
         self.unlimited = unlimited
     }
-    private enum CodingKeys: String, CodingKey { case provider, weekly, fiveHour, fetchedAt, source, issue, modelQuotas, unlimited }
+    private enum CodingKeys: String, CodingKey { case provider, weekly, fiveHour, fetchedAt, source, issue, modelQuotas, unlimited, manualResets }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         provider = try values.decode(ProviderID.self, forKey: .provider)
@@ -150,6 +178,7 @@ public struct UsageSnapshot: Codable, Equatable, Sendable {
         issue = try values.decodeIfPresent(String.self, forKey: .issue)
         modelQuotas = try values.decodeIfPresent([ModelQuota].self, forKey: .modelQuotas)
         unlimited = try values.decodeIfPresent(Bool.self, forKey: .unlimited)
+        manualResets = try? values.decode(ManualResetBalance.self, forKey: .manualResets)
         // Written before `/usage` resets carried their precision (Q-05). Claude's model
         // buckets always come from `/usage`, also inside a status-line snapshot that
         // kept them (0.2.4 snapshot.json); the status line's own windows are exact.
@@ -335,6 +364,7 @@ public enum UsageParser {
             }
         }
         var snapshot = UsageSnapshot(provider: .codex, weekly: weekly, fiveHour: five, fetchedAt: now, source: "Codex CLI")
+        snapshot.manualResets = ManualResetBalance(result["rateLimitResetCredits"])
         // No window in the account bucket and the documented unlimited-credits flag
         // (app-server v2 `CreditsSnapshot.unlimited`): a known answer. Without the
         // flag (API-key sign-in, a plan name, an empty answer) the limit is unknown.

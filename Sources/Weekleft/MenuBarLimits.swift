@@ -164,6 +164,7 @@ struct MenuBarLimitEntry: Equatable, Identifiable {
     var style: MenuBarLimitsStyle = .bars { didSet { needsDisplay = true } }
     var iconColor: MenuBarLimitsColor = .system { didSet { needsDisplay = true } }
     var meterColor: MenuBarLimitsColor = .provider { didSet { needsDisplay = true } }
+    var resetDot: NSColor? { didSet { needsDisplay = true } }
     var showsResetCountdown = false { didSet { needsDisplay = true } }
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -181,8 +182,9 @@ struct MenuBarLimitEntry: Equatable, Identifiable {
         // neighbouring menu bar items keep their positions when it is toggled.
         let longest = entries.map { (countdown($0) as NSString).size(withAttributes: [.font: countdownFont]).width }.max() ?? 0
         let widestValue = (self.widestValue as NSString).size(withAttributes: [.font: valueFont]).width
-        if style == .percentages { return ceil(widestValue) }
-        return ceil(max(longest, widestValue))
+        let extra: CGFloat = resetDot == nil ? 0 : 6
+        if style == .percentages { return ceil(widestValue) + extra }
+        return ceil(max(longest, widestValue)) + extra
     }
     private var barBlockWidth: CGFloat { logoSize + iconTextSpacing + textColumnWidth }
     var slotWidth: CGFloat { style == .rings ? 34 : barBlockWidth + providerSpacing }
@@ -217,6 +219,15 @@ struct MenuBarLimitEntry: Equatable, Identifiable {
         super.draw(dirtyRect)
         for (index, entry) in entries.enumerated() {
             let x = CGFloat(index) * slotWidth
+            if entry.provider == .codex, let resetDot {
+                let right = style == .rings ? slotWidth - 2 : edgeInset + barBlockWidth
+                let dot = NSBezierPath(ovalIn: NSRect(x: x + right - 4, y: 1, width: 6, height: 6))
+                NSColor.windowBackgroundColor.withAlphaComponent(0.7).setStroke()
+                dot.lineWidth = 1.5
+                dot.stroke()
+                resetDot.setFill()
+                dot.fill()
+            }
             let tint = (meterColor == .system ? NSColor.labelColor : accent(entry.provider))
                 .withAlphaComponent(entry.stale ? 0.5 : 1)
             if style == .rings {
@@ -286,6 +297,7 @@ struct MenuBarLimitEntry: Equatable, Identifiable {
 }
 
 @MainActor final class MenuBarLimitsPanelModel: ObservableObject {
+    var resets: CodexResets?
     @Published var entries: [MenuBarLimitEntry] = []
     @Published var period: MenuBarLimitsPeriod = .weekly
     @Published var iconColor: MenuBarLimitsColor = .system
@@ -340,7 +352,7 @@ struct MenuBarPopoverPresenter {
     /// `network` is the store's connection, whose offline state blocks refreshing.
     /// `onRepair` opens the client's setup step, as the Connections card does;
     /// without it the button opens the limits settings.
-    init(onSelectPeriod: @escaping (MenuBarLimitsPeriod) -> Void = { _ in }, onRefresh: @escaping () -> Void = {},
+    init(resets: CodexResets? = nil, onSelectPeriod: @escaping (MenuBarLimitsPeriod) -> Void = { _ in }, onRefresh: @escaping () -> Void = {},
          onShow: @escaping () -> Void = {}, onHide: @escaping () -> Void = {}, onOpenMenu: @escaping () -> Void = {},
          onRepair: ((ConnectionRepairRequest) -> Void)? = nil, contextMenu: (() -> NSMenu)? = nil,
          language: LanguageSettings? = nil, defaults: UserDefaults = .standard, network: NetworkConnection? = nil,
@@ -352,6 +364,15 @@ struct MenuBarPopoverPresenter {
         self.contextMenu = contextMenu
         self.onShow = onShow; self.onHide = onHide; self.onRepair = onRepair; self.autosaveName = autosaveName
         super.init()
+        panel.resets = resets
+        resets?.resize = { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.content.resetDot = self.panel.resets?.summaryNotice?.color
+                if self.isPopoverShown { self.sizePopoverToContent() }
+                else { self.statusItem?.length = self.content.preferredWidth }
+            }
+        }
         popover.behavior = .transient; popover.delegate = self
         popover.contentViewController = NSHostingController(rootView: MenuBarLimitsPopoverRoot(language: language ?? .shared, defaults: defaults,
             popover: MenuBarLimitsPopover(model: panel,
@@ -363,6 +384,7 @@ struct MenuBarPopoverPresenter {
             .sink { [weak self] offline in
                 guard let self else { return }
                 panel.offline = offline
+                refresh()
                 if isPopoverShown { sizePopoverToContent() }
             }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -373,14 +395,17 @@ struct MenuBarPopoverPresenter {
                 refreshing: Bool = false, now: Date = Date()) {
         self.snapshots = snapshots; self.providers = providers; self.preferences = preferences; panel.refreshing = refreshing
         refresh(now: now)
-        if statusItem != nil && timer == nil {
+        if (statusItem != nil || (panel.resets != nil && providers.contains(.codex))) && timer == nil {
             let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in Task { @MainActor in self?.refresh() } }
             timer.tolerance = 2; RunLoop.main.add(timer, forMode: .common); self.timer = timer
-        } else if statusItem == nil { timer?.invalidate(); timer = nil }
+        } else if statusItem == nil && (panel.resets == nil || !providers.contains(.codex)) { timer?.invalidate(); timer = nil }
     }
     func refresh(now: Date = Date()) {
         let entries = preferences.enabled ? MenuBarLimitEntry.make(snapshots: snapshots, providers: providers, preferences: preferences, now: now) : []
         panel.entries = entries; panel.period = preferences.period
+        panel.resets?.update(snapshot: snapshots.first { $0.provider == .codex },
+                             enabled: providers.contains(.codex), offline: panel.offline, now: now)
+        content.resetDot = panel.resets?.summaryNotice?.color
         panel.iconColor = preferences.iconColor; panel.meterColor = preferences.meterColor
         guard !entries.isEmpty else {
             close()
@@ -412,16 +437,21 @@ struct MenuBarPopoverPresenter {
     func selectPeriod(_ period: MenuBarLimitsPeriod) {
         preferences.period = period; onSelectPeriod(period); refresh()
     }
+    func showResets() {
+        guard let button = statusItem?.button else { onOpenLimits(); return }
+        if !isPopoverShown {
+            onShow()
+            sizePopoverToContent()
+            presenter.show(popover, button)
+        }
+    }
     @objc private func togglePopover() {
         if StatusItemClick.opensMenu(NSApp.currentEvent), let item = statusItem, let menu = contextMenu?() {
             close(); item.menu = menu; item.button?.performClick(nil); item.menu = nil
             return
         }
         guard !isPopoverShown else { close(); return }
-        guard let button = statusItem?.button else { return }
-        onShow()
-        sizePopoverToContent()
-        presenter.show(popover, button)
+        showResets()
     }
     var isPopoverShown: Bool { presenter.isShown(popover) }
     private func sizePopoverToContent() {
@@ -434,10 +464,12 @@ struct MenuBarPopoverPresenter {
     func popoverDidShow(_ notification: Notification) { dismissal.start(for: popover) }
     func popoverDidClose(_ notification: Notification) {
         dismissal.stop(); onHide()
+        panel.resets?.expanded = false
         if let statusItem { statusItem.length = content.preferredWidth }
     }
     func close() { presenter.close(popover) }
     func stop() {
+        panel.resets?.stop()
         close(); dismissal.stop(); timer?.invalidate(); timer = nil; networkObserver = nil
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
         statusItem = nil; content.removeFromSuperview()
@@ -472,7 +504,7 @@ struct MenuBarLimitsPopover: View {
             HStack {
                 Text(L("Осталось")).font(.system(size: 19, weight: .semibold))
                 Spacer()
-                Button(action: onRefresh) {
+                Button(action: { onRefresh(); model.resets?.poll(manual: true) }) {
                     if model.refreshing { ProgressView().controlSize(.small).frame(width: 18, height: 18) }
                     else { Image(systemName: "arrow.clockwise").frame(width: 18, height: 18) }
                 }
@@ -511,7 +543,8 @@ struct MenuBarLimitsPopover: View {
                         }
                     }.frame(height: 6).accessibilityHidden(true)
                     if let resetDate = entry.resetDate {
-                        Text(L("Сброс через {0}", entry.countdown)).font(.system(size: 12, weight: .medium))
+                        Text(entry.provider == .codex && model.resets != nil
+                             ? "Плановый сброс через " + entry.countdown : L("Сброс через {0}", entry.countdown)).font(.system(size: 12, weight: .medium))
                         Text(resetDate).font(.system(size: 11)).foregroundStyle(.secondary)
                     } else {
                         Text(entry.note ?? L(entry.remaining == nil ? "Нет данных" : "Время сброса неизвестно"))
@@ -522,6 +555,9 @@ struct MenuBarLimitsPopover: View {
                     }
                     ForEach(entry.modelLines, id: \.name) { line in modelLine(line, provider: entry.provider) }
                     if let attention = entry.attention { signIn(attention) }
+                    if entry.provider == .codex, let resets = model.resets {
+                        CodexResetCard(resets: resets).padding(.top, 5)
+                    }
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 Divider()
             }

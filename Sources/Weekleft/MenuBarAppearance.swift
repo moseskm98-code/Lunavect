@@ -818,7 +818,7 @@ struct MenuBarAppearanceView: View {
                 }.toggleStyle(.switch).controlSize(.small)
                     .accessibilityIdentifier("menu-bar-sessions-enabled")
                 SettingsToggleRow(title: L("Остров у выреза экрана"), isOn: $appearance.showsNotchIsland,
-                                  detail: L("Работающие и ждущие вас сессии видны у выреза. Наведите курсор, чтобы раскрыть список; щелчок открывает сессию. На экране без выреза остров появляется, только пока есть работа."))
+                                  detail: L("Наведите курсор на вырез, чтобы увидеть сводку. Нажмите на задачу для списка сессий или на процент для сбросов и напоминаний."))
                     .accessibilityIdentifier("menu-bar-notch-island")
                     .onAppear { notchNeighbor = NotchGeometry.otherOwner() }
                 if appearance.showsNotchIsland, let notchNeighbor {

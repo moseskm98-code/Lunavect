@@ -159,7 +159,11 @@ enum StatusItemClick {
             if !visible { self.popover.performClose(nil) }
             self.menuBarAnimator?.setVisible(visible)
         }
-        menuBarLimits = MenuBarLimitsController(onSelectPeriod: { [weak self] in self?.menuBarAppearance.limits.period = $0 },
+        let resets = environment.isPreview ? nil : CodexResets(defaults: environment.defaults)
+        resets?.refreshAccount = { [weak self] in
+            Task { await self?.store.refresh(provider: .codex) }
+        }
+        menuBarLimits = MenuBarLimitsController(resets: resets, onSelectPeriod: { [weak self] in self?.menuBarAppearance.limits.period = $0 },
             onRefresh: { [weak self] in Task { await self?.store.refresh() } },
             onShow: { [weak self] in self?.popover.performClose(nil); self?.menuBarAnimator?.setPopoverOpen(true) },
             onHide: { [weak self] in self?.menuBarAnimator?.setPopoverOpen(self?.popover.isShown == true) },
@@ -194,11 +198,16 @@ enum StatusItemClick {
             features.onControlAction = { [weak self] action, id in self?.controls.handle(action: action, controlID: id) }
             features.limitCutOff = { [weak self] session in self?.controls.limitCutOff(session) ?? (false, nil) }
             features.onOpenSession = { [weak self] id in self?.openSession(id: id) }
+            features.onResetNotice = { [weak self] in self?.presentIsland(.credits) }
             features.start()
-            let island = NotchIslandController(onOpen: { [weak self] id in self?.openSession(id: id) },
-                                               onOpenPanel: { [weak self] in self?.showSessions() })
+            let manual = ManualResetMonitor(defaults: environment.defaults)
+            guard let resets else { return }
+            let island = NotchIslandController(manual: manual, resets: resets, onOpen: { [weak self] id in self?.openSession(id: id) },
+                                               onOpenPanel: { [weak self] in self?.showIslandSessions() })
             island.start(sessions: sessions, store: store, appearance: menuBarAppearance)
             notchIsland = island
+            manual.start(store, resets: resets)
+            features.onManualResetNotice = { [weak self] in self?.presentIsland(.credits) }
             let registration = WidgetRegistration(defaults: environment.defaults, health: .live)
             widgetRegistration = registration
             registration.start()
@@ -240,7 +249,9 @@ enum StatusItemClick {
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.openedFromURL else { return }
                 if !self.environment.isPreview && WelcomeProgress.shouldPresent(defaults: self.environment.defaults) { self.showWelcome() }
-                else { self.showSessions() }
+                else if !self.menuBarAppearance.showsSessionStatus && self.menuBarAppearance.showsNotchIsland {
+                    self.presentIsland(.summary)
+                } else { self.showSessions() }
             }
         }
     }
@@ -327,6 +338,18 @@ enum StatusItemClick {
         windows.addItem(withTitle: L("Закрыть"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         main.addItem(windowItem); NSApp.mainMenu = main; NSApp.windowsMenu = windows
     }
+    private func showIslandSessions() {
+        guard let island = notchIsland, let view = island.anchor else { showSessions(); return }
+        menuBarLimits?.close()
+        let y = view.isFlipped ? island.state.notch.height : view.bounds.height - island.state.notch.height
+        let marker = NSRect(x: view.bounds.midX, y: y, width: 1, height: 1)
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: marker, of: view, preferredEdge: .minY)
+        island.showingSessionPanel = popover.isShown
+        popover.contentViewController?.view.window?.makeKey()
+        Task { await sessions.refresh() }
+    }
+
     @objc func showSessions() {
         guard menuBarAppearance.showsSessionStatus else { showMenuBarSettings(); return }
         menuBarLimits?.close()
@@ -383,6 +406,7 @@ enum StatusItemClick {
         popoverDismissal.stop()
     }
     func popoverDidClose(_ notification: Notification) {
+        notchIsland?.showingSessionPanel = false
         sessionPanelState.isVisible = false
         sessions.setPanelVisible(false)
         popover.behavior = .transient
@@ -520,10 +544,26 @@ enum StatusItemClick {
         popover.performClose(nil)
         showSettings()
     }
+    private func presentIsland(_ page: IslandPage) {
+        menuBarLimits?.close()
+        popover.performClose(nil)
+        if notchIsland?.present(page) != true { menuBarLimits?.showResets() }
+    }
+
     @objc func quit() { NSApp.terminate(nil) }
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let url = urls.first.flatMap(AppURLRoute.normalized) else { return }
         openedFromURL = true
+        if url.host == "island" {
+            let page = IslandPage(rawValue: url.lastPathComponent) ?? .summary
+            DispatchQueue.main.async { [weak self] in self?.presentIsland(page) }
+            return
+        }
+        if url.host == "resets" {
+            if menuBarLimits?.statusItem == nil { presentIsland(.credits) }
+            else { menuBarLimits?.showResets() }
+            return
+        }
         if url.host == "settings", url.path == "/menu-bar" {
             welcomeWindow?.orderOut(nil)
             showMenuBarSettings()

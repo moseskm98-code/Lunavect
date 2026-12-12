@@ -62,6 +62,10 @@
 		5428ED5B1D21F5A8E160C5A7 /* Main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B3316FCA7B91978568431AF /* Main.swift */; };
 		54E58B79D7851E57E9F03FBE /* LunavectMarkLeft.png in Resources */ = {isa = PBXBuildFile; fileRef = 8A583D7DA3745D14EAE37EF0 /* LunavectMarkLeft.png */; };
 		55225E66BCD5F4CD91B9A909 /* SessionControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2DC823A41EEFC0265F4D7DE /* SessionControls.swift */; };
+		1A67A71B635F49D693791FAD /* ManualResets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38F9D0ECE61A471E83DE302A /* ManualResets.swift */; };
+		4C623A8B018299DD28EC4F88 /* CodexHealth.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09C963D441BC15756CB7E66D /* CodexHealth.swift */; };
+		B26D225F7C724D5B9878BED2 /* IslandDetails.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FA03C350D624A15BDCA3242 /* IslandDetails.swift */; };
+		66DFA5AD11E39656ACB58133 /* CodexResets.swift in Sources */ = {isa = PBXBuildFile; fileRef = A602E373B5426DD1B0FAD318 /* CodexResets.swift */; };
 		559F689E384DD80303DB5031 /* MenuBarLimits.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECAC781EC4BD9E685A603326 /* MenuBarLimits.swift */; };
 		57730EEA34A2432B108BB937 /* SessionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20A03157D076BE897B5CF275 /* SessionsView.swift */; };
 		57E5FCF01E4EDAB6AC3FD99E /* IDEConnectors in Resources */ = {isa = PBXBuildFile; fileRef = 65F66722D2E73957F8BF1AA8 /* IDEConnectors */; };
@@ -304,6 +308,10 @@
 		E36F2B5C53BA780AD42975FB /* ActivityStatisticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityStatisticsView.swift; sourceTree = "<group>"; };
 		E4BCE80157433D952E718FFB /* Translations.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Translations.json; sourceTree = "<group>"; };
 		E7205CE1322E0292A795E59A /* ConnectionDiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionDiagnosticsView.swift; sourceTree = "<group>"; };
+		38F9D0ECE61A471E83DE302A /* ManualResets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualResets.swift; sourceTree = "<group>"; };
+		09C963D441BC15756CB7E66D /* CodexHealth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexHealth.swift; sourceTree = "<group>"; };
+		7FA03C350D624A15BDCA3242 /* IslandDetails.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IslandDetails.swift; sourceTree = "<group>"; };
+		A602E373B5426DD1B0FAD318 /* CodexResets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexResets.swift; sourceTree = "<group>"; };
 		ECAC781EC4BD9E685A603326 /* MenuBarLimits.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarLimits.swift; sourceTree = "<group>"; };
 		ED52819098062FE231BCF7D9 /* IDEBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IDEBridge.swift; sourceTree = "<group>"; };
 		EDF10245468ECDAC3E852D65 /* LimitAlerts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LimitAlerts.swift; sourceTree = "<group>"; };
@@ -453,6 +461,10 @@
 				F9C6C5B745CEBE840B9D5ABA /* LanguageSettings.swift */,
 				9B3316FCA7B91978568431AF /* Main.swift */,
 				0219A08FBDA0BC2CE1AA753D /* MenuBarAppearance.swift */,
+				38F9D0ECE61A471E83DE302A /* ManualResets.swift */,
+				09C963D441BC15756CB7E66D /* CodexHealth.swift */,
+				7FA03C350D624A15BDCA3242 /* IslandDetails.swift */,
+				A602E373B5426DD1B0FAD318 /* CodexResets.swift */,
 				ECAC781EC4BD9E685A603326 /* MenuBarLimits.swift */,
 				0359C5E77621B5ABEB05B9ED /* MenuBarScenes.swift */,
 				7B25833EE70D59253473D1C4 /* NotchIsland.swift */,
@@ -892,6 +904,10 @@
 				E7EBF0F06FD9A2247CB01BA2 /* Localization.swift in Sources */,
 				5428ED5B1D21F5A8E160C5A7 /* Main.swift in Sources */,
 				E2D52098F99963C1A1161291 /* MenuBarAppearance.swift in Sources */,
+				1A67A71B635F49D693791FAD /* ManualResets.swift in Sources */,
+				4C623A8B018299DD28EC4F88 /* CodexHealth.swift in Sources */,
+				B26D225F7C724D5B9878BED2 /* IslandDetails.swift in Sources */,
+				66DFA5AD11E39656ACB58133 /* CodexResets.swift in Sources */,
 				559F689E384DD80303DB5031 /* MenuBarLimits.swift in Sources */,
 				5B9C99F54EE0C2AA3E637D65 /* MenuBarScenes.swift in Sources */,
 				EA166D92853F3D1040A15B16 /* Models.swift in Sources */,

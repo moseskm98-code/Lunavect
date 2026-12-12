@@ -22,6 +22,7 @@ import WeekleftCore
     private var loop: Task<Void, Never>?
     private var savedAt = Date.distantPast
     private var unsaved = false
+    private var estimates: [ProviderID: (date: Date, window: QuotaWindow, value: TokenLedger.LimitEstimate?)] = [:]
 
     /// - Parameter url: nil keeps the ledger in memory (previews, tests without a fixture file).
     /// - Parameter scan: reads the logs; under tests the default reads nothing, so no test sees the real logs.
@@ -67,6 +68,7 @@ import WeekleftCore
             var value = updated
             onDaily?(value.daily, replaceFrom(value, now: now))
             value.pruneDays(now: now)
+            estimates.removeAll(keepingCapacity: true)
             ledger = value; unsaved = true
         }
         if catchingUp != (updated.caughtUp != true) { catchingUp = updated.caughtUp != true }
@@ -96,6 +98,12 @@ import WeekleftCore
 
     /// Estimated percent of a limit window a session used, and its current pace in percent an hour.
     func share(of session: SessionTokens, window: QuotaWindow?, now: Date) -> (percent: Double, perHour: Double)? {
-        ledger.limitUsage(of: session, window: window, now: now)
+        guard let window else { return nil }
+        if let cached = estimates[session.provider], cached.date == now, cached.window == window {
+            return cached.value?.usage(of: session)
+        }
+        let estimate = ledger.limitEstimate(for: session.provider, window: window, now: now)
+        estimates[session.provider] = (now, window, estimate)
+        return estimate?.usage(of: session)
     }
 }

@@ -129,6 +129,8 @@ struct PanelShortcut: Codable, Equatable {
     }
     @Published var busy = false
     @Published private(set) var shortcut: PanelShortcut?
+    var onManualResetNotice: (() -> Void)?
+    var onResetNotice: (() -> Void)?
     var onTogglePanel: (() -> Void)?
     var onOpenSession: ((String) -> Void)?
     /// A button in a limit or continuation notice: the action and the control's id.
@@ -289,7 +291,15 @@ struct PanelShortcut: Codable, Equatable {
         setIssue(nil, for: .notifications)
         guard enabled else {
             if waitingPermission == .notifications { stopPermissionWatch() }
-            banners = false; center?.removeAllPendingNotificationRequests(); center?.removeAllDeliveredNotifications(); return
+            banners = false
+            if let center {
+                let pending = await center.pendingNotificationRequests()
+                let shown = await center.deliveredNotifications().map(\.request)
+                let ordinary = { (item: UNNotificationRequest) in !["codex-manual", "codex-resets"].contains(item.content.threadIdentifier) }
+                center.removePendingNotificationRequests(withIdentifiers: pending.filter(ordinary).map(\.identifier))
+                center.removeDeliveredNotifications(withIdentifiers: shown.filter(ordinary).map(\.identifier))
+            }
+            return
         }
         busy = true; defer { busy = false }
         let generation = lifecycleGeneration
@@ -502,6 +512,7 @@ struct PanelShortcut: Codable, Equatable {
         } else if shouldPlaySound { playSound(kind) }
     }
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        if ["codex-resets", "codex-manual"].contains(notification.request.content.threadIdentifier) { return [.banner, .list] }
         let hasSound = notification.request.content.sound != nil
         let control = notification.request.content.categoryIdentifier.hasPrefix("lunavect.control.")
         return await notificationPresentationOptions(hasSound: hasSound, sessionControl: control)
@@ -516,6 +527,18 @@ struct PanelShortcut: Codable, Equatable {
     }
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         // Only copied, Sendable identifiers cross onto the app's actor.
+        if response.notification.request.content.threadIdentifier == "codex-manual" {
+            if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+                await MainActor.run { self.onManualResetNotice?() }
+            }
+            return
+        }
+        if response.notification.request.content.threadIdentifier == "codex-resets" {
+            if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+                await MainActor.run { self.onResetNotice?() }
+            }
+            return
+        }
         let info = response.notification.request.content.userInfo
         let action = response.actionIdentifier
         await receiveNotificationResponse(sessionID: info["sessionID"] as? String, repair: info["repair"] as? String,

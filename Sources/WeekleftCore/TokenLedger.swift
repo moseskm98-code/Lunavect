@@ -522,20 +522,35 @@ public struct TokenLedger: Codable, Sendable, Equatable {
         return sessions.values.reduce(0) { $1.provider == provider ? $0 + $1.weight(from: start, to: end) : $0 }
     }
 
-    /// Use the same time boundaries and granularity for every session and the
-    /// denominator. The provider's recent minute totals cannot be mixed with
-    /// entire session hours, especially right after a mid-hour quota reset.
-    public func limitUsage(of session: SessionTokens, window: QuotaWindow?, now: Date) -> (percent: Double, perHour: Double)? {
+    /// Reuse one provider denominator for all rows in a single UI refresh.
+    /// No session history is copied into the estimate.
+    public struct LimitEstimate: Sendable {
+        fileprivate let provider: ProviderID
+        fileprivate let start: Date
+        fileprivate let end: Date
+        fileprivate let scale: Double
+
+        public func usage(of session: SessionTokens) -> (percent: Double, perHour: Double)? {
+            guard session.provider == provider else { return nil }
+            let week = session.windowWeight(since: start, now: end)
+            let recent = session.windowWeight(since: max(start, end.addingTimeInterval(-3600)), now: end)
+            return (week * scale, recent * scale)
+        }
+    }
+
+    /// The numerator and denominator must use the same time boundaries and granularity.
+    public func limitEstimate(for provider: ProviderID, window: QuotaWindow?, now: Date) -> LimitEstimate? {
         guard let window, let resets = window.resetsAt, resets > now, window.usedPercent > 0 else { return nil }
         let start = resets.addingTimeInterval(-Double(window.durationMinutes) * 60)
         let total = sessions.values.reduce(0.0) { sum, entry in
-            entry.provider == session.provider ? sum + entry.windowWeight(since: start, now: now) : sum
+            entry.provider == provider ? sum + entry.windowWeight(since: start, now: now) : sum
         }
         guard total > 0 else { return nil }
-        let scale = window.usedPercent / total
-        let week = session.windowWeight(since: start, now: now)
-        let recent = session.windowWeight(since: max(start, now.addingTimeInterval(-3600)), now: now)
-        return (week * scale, recent * scale)
+        return LimitEstimate(provider: provider, start: start, end: now, scale: window.usedPercent / total)
+    }
+
+    public func limitUsage(of session: SessionTokens, window: QuotaWindow?, now: Date) -> (percent: Double, perHour: Double)? {
+        limitEstimate(for: session.provider, window: window, now: now)?.usage(of: session)
     }
 
     public func limitPercent(of session: SessionTokens, window: QuotaWindow?, now: Date) -> Double? {
