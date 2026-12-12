@@ -860,6 +860,17 @@ struct SessionTokenUsage: Equatable {
     let detail: String
     var weekLabel: String? { percentLabel.map { $0 + " недели" } }
 
+    /// A partial total can make the projected time remaining too optimistic.
+    static func combinedRate(ids: Set<String>, rate: (String) -> Double?) -> Double? {
+        guard !ids.isEmpty else { return nil }
+        var sum = 0.0
+        for id in ids.sorted() {
+            guard let value = rate(id), value.isFinite, value >= 0 else { return nil }
+            sum += value
+        }
+        return sum.isFinite ? sum : nil
+    }
+
     @MainActor static func estimate(_ value: Double) -> String {
         if value == 0 { return PercentText.format(0) }
         if value < 0.05 { return "<" + TokenMonitorView.percent(0.1) }

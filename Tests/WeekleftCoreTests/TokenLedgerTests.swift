@@ -279,6 +279,29 @@ final class TokenLedgerTests: XCTestCase {
         XCTAssertEqual(item.rate(now: now), 600, accuracy: 0.001)
     }
 
+    func testSessionShareStaysStableAfterMinuteHistoryExpires() throws {
+        let start = now - 615
+        let week = try QuotaWindow(usedPercent: 6, durationMinutes: 10080, resetsAt: start + 604800)
+        var ledger = TokenLedger()
+        for (id, offset, input) in [("a", -1000, 90000), ("a", 20, 100), ("b", 60, 200)] {
+            ledger.record(TokenCounts(input: Int64(input)), provider: .codex, session: id, cwd: "", model: "",
+                          subagent: false, at: start + Double(offset), now: now, calendar: .current)
+        }
+        let current = try XCTUnwrap(ledger.sessions["codex:a"])
+        let before = try XCTUnwrap(ledger.limitPercent(of: current, window: week, now: now))
+        XCTAssertEqual(before, 2, accuracy: 0.0001)
+        // Preserve the known split before the 15-minute samples age out.
+        XCTAssertTrue(ledger.rememberBoundary(provider: .codex, start: start, now: now))
+        XCTAssertFalse(ledger.rememberBoundary(provider: .codex, start: start, now: now))
+        ledger.record(TokenCounts(input: 500), provider: .codex, session: "a", cwd: "", model: "",
+                      subagent: true, at: start - 60, now: now, calendar: .current)
+        ledger.pruneSessions(now: start + 1800)
+        let copy = try JSONDecoder().decode(TokenLedger.self, from: JSONEncoder().encode(ledger))
+        let restored = try XCTUnwrap(copy.sessions["codex:a"])
+        let later = try XCTUnwrap(copy.limitPercent(of: restored, window: week, now: start + 1800))
+        XCTAssertEqual(later, before, accuracy: 0.0001)
+    }
+
     func testOldDaysFeedTheArchiveButNotTheSessions() throws {
         var ledger = TokenLedger()
         let calendar = Calendar(identifier: .gregorian)

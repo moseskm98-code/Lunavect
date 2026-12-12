@@ -208,6 +208,7 @@ import WeekleftCore
         started = true
         network.start(); activityService.start(providers: providers)
         tokenService.onDaily = { [weak activityService] in activityService?.setTokens($0, replaceFrom: $1) }
+        tokenService.weeklySnapshots = { [weak self] in self?.snapshots ?? [] }
         tokenService.start()
         requestBackgroundRefresh(trigger: .launch)
         let generation = lifecycleGeneration

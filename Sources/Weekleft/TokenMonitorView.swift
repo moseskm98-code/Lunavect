@@ -18,6 +18,18 @@ struct TokenMonitorRow: Identifiable, Equatable {
     let perHour: Double
     let last: Date
 
+    static func activeRate(_ provider: ProviderID, sessions: [AgentSession], rows: [TokenMonitorRow], now: Date) -> Double? {
+        let ids = Set(sessions.lazy.filter {
+            $0.provider == provider && $0.isCurrent(now: now) && $0.effectivePhase(now: now).isActive
+        }.map(\.id))
+        guard !ids.isEmpty else { return 0 }
+        var rates = [String: Double]()
+        for row in rows where row.provider == provider && row.weekPercent >= 0 {
+            rates[row.id] = row.perHour
+        }
+        return SessionTokenUsage.combinedRate(ids: ids) { rates[$0] }
+    }
+
     @MainActor static func rows(tokens: TokenService, snapshots: [UsageSnapshot], sessions: [AgentSession], details: ActivityDetails,
                                 now: Date, onlyRecent: Bool) -> [TokenMonitorRow] {
         // Titles of live sessions first, then those the activity details remember.
@@ -78,8 +90,9 @@ struct TokenMonitorView: View {
     }
 
     private func providerTile(_ provider: ProviderID, rows: [TokenMonitorRow], now: Date) -> some View {
-        let week = store.snapshots.first { $0.provider == provider }?.weekly
-        let pace = rows.filter { $0.provider == provider }.reduce(0) { $0 + $1.perHour }
+        let snapshot = store.snapshots.first { $0.provider == provider }
+        let week = snapshot.flatMap { $0.isStale(window: $0.weekly, now: now) ? nil : $0.weekly }
+        let pace = TokenMonitorRow.activeRate(provider, sessions: sessions.sessions, rows: rows, now: now)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 ProviderLogo(id: provider).scaleEffect(0.5).frame(width: 16, height: 16)
@@ -88,8 +101,13 @@ struct TokenMonitorView: View {
             }
             if let week {
                 Text(L("Неделя: {0}", PercentText.format(Int(week.usedPercent.rounded())))).font(.system(size: 18, weight: .semibold)).monospacedDigit()
-                Text(pace >= 0.05 ? L("Сейчас ≈ {0} в час", Self.percent(pace)) : L("Сейчас не расходуется"))
+                Text(pace.map { value in
+                    value == 0 ? L("Сейчас не расходуется") : value < 0.05
+                        ? L("{0} в час", "<" + Self.percent(0.1))
+                        : L("Сейчас ≈ {0} в час", Self.percent(value))
+                } ?? L("Нет данных"))
                     .font(.system(size: 12)).foregroundStyle(.secondary)
+                    .help("Суммарный темп активных сессий за последние 15 минут в пересчёте на час.")
                 if let resets = week.resetsAt {
                     Text(L("Сброс {0}", resets.formatted(.dateTime.weekday(.abbreviated).hour().minute().locale(L10n.locale))))
                         .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -121,7 +139,7 @@ struct TokenMonitorView: View {
                 Text(row.weekPercent >= 0 ? Self.percent(row.weekPercent) : "—").monospacedDigit()
             }.width(min: 96, ideal: 104)
             TableColumn(L("Сейчас"), value: \.perHour) { row in
-                Text(row.perHour >= 0.05 ? L("{0} в час", Self.percent(row.perHour)) : "—").monospacedDigit()
+                Text(row.perHour > 0 ? L("{0} в час", row.perHour < 0.05 ? "<" + Self.percent(0.1) : Self.percent(row.perHour)) : "—").monospacedDigit()
                     .help("Темп за последние 15 минут в пересчёте на час.")
             }.width(min: 70, ideal: 90)
             TableColumn(L("Активность"), value: \.last) { row in

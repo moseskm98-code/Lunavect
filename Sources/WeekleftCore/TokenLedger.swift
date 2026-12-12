@@ -73,6 +73,14 @@ public struct SessionTokens: Codable, Sendable, Equatable {
     fileprivate var startedAt: Date?
     fileprivate var observedSince: Date?
 
+    // Keep just the pre-reset part of the boundary hour when minute samples
+    // are still available. It must not be estimated again 15 minutes later.
+    fileprivate struct Boundary: Codable, Equatable, Sendable {
+        let start: Date
+        var excluded: Double
+    }
+    fileprivate var boundary: Boundary?
+
     fileprivate mutating func addRecent(weight: Double, at time: Date) {
         let second = Int(floor(time.timeIntervalSince1970))
         if minutes == nil { minutes = [:] }
@@ -111,6 +119,7 @@ public struct SessionTokens: Codable, Sendable, Equatable {
         }
         let hour = Int(floor(start.timeIntervalSince1970 / 3600))
         let total = weight(from: start, to: now)
+        if let boundary, boundary.start == start { return max(0, total - boundary.excluded) }
         guard let boundary = hours[hour], boundary > 0 else { return total }
         let from = max(Double(hour) * 3600, (first ?? .distantPast).timeIntervalSince1970)
         let until = min(Double(hour + 1) * 3600, (min(now, last ?? now)).timeIntervalSince1970)
@@ -269,7 +278,7 @@ public struct TokenLedger: Codable, Sendable, Equatable {
             // Existing installations already have cursors. Seed only recent
             // Codex tails once, without touching saved totals or cursor offsets.
             if !cursors.isEmpty {
-                seedPace(now: now, calendar: calendar, budget: min(maximumBytes, 8_388_608),
+                report.bytesRead += seedPace(now: now, calendar: calendar, budget: min(maximumBytes, 8_388_608),
                          deadline: deadline, monotonicNow: monotonicNow)
             }
             hasSessionMinutes = true
@@ -300,16 +309,20 @@ public struct TokenLedger: Codable, Sendable, Equatable {
     }
 
     private mutating func seedPace(now: Date, calendar: Calendar, budget: Int64, deadline: TimeInterval,
-                                  monotonicNow: () -> TimeInterval) {
+                                  monotonicNow: () -> TimeInterval) -> Int64 {
         let cutoff = now.addingTimeInterval(-SessionTokens.paceInterval)
         var remaining = budget
         var sample = TokenLedger()
         var coverage = [String: Date]()
-        for (path, old) in cursors {
+        let tails = cursors.compactMap { path, old -> (String, TokenFileCursor, Date)? in
+            guard let id = old.parent ?? old.session, old.total != nil, old.offset > 0,
+                  let last = sessions[Self.sessionKey(.codex, id)]?.last, last >= cutoff else { return nil }
+            return (path, old, last)
+        }.sorted { $0.2 == $1.2 ? $0.0 < $1.0 : $0.2 > $1.2 }
+        for (path, old, _) in tails {
             guard remaining > 0, monotonicNow() < deadline else { break }
-            guard let id = old.parent ?? old.session, old.total != nil, old.offset > 0 else { continue }
+            guard let id = old.parent ?? old.session else { continue }
             let key = Self.sessionKey(.codex, id)
-            guard let last = sessions[key]?.last, last >= cutoff else { continue }
             var info = stat()
             guard lstat(path, &info) == 0, UInt64(info.st_ino) == old.inode,
                   info.st_size >= old.offset, Double(info.st_mtimespec.tv_sec) >= cutoff.timeIntervalSince1970 else { continue }
@@ -318,8 +331,7 @@ public struct TokenLedger: Codable, Sendable, Equatable {
             cursor.offset = old.offset - length
             cursor.total = nil
             cursor.baselinePending = cursor.offset > 0
-            remaining -= length
-            _ = sample.read(URL(fileURLWithPath: path), provider: .codex, cursor: &cursor,
+            remaining -= sample.read(URL(fileURLWithPath: path), provider: .codex, cursor: &cursor,
                             now: now, calendar: calendar, budget: length, deadline: deadline,
                             monotonicNow: monotonicNow)
             if let first = sample.sessions[key]?.first {
@@ -330,6 +342,7 @@ public struct TokenLedger: Codable, Sendable, Equatable {
             sessions[key]?.minutes = sample.sessions[key]?.minutes
             sessions[key]?.observedSince = coverage[key] ?? now
         }
+        return budget - remaining
     }
 
     /// Reads complete lines from the cursor on; a partial last line waits for the next scan.
@@ -566,9 +579,34 @@ public struct TokenLedger: Codable, Sendable, Equatable {
         value.total += counts
         if subagent { value.subagents += counts }
         value.models[model.isEmpty ? "?" : model, default: TokenCounts()] += counts
-        value.hours[Int(floor(date.timeIntervalSince1970 / 3600)), default: 0] += counts.weight(provider)
+        let hour = Int(floor(date.timeIntervalSince1970 / 3600))
+        let weight = counts.weight(provider)
+        value.hours[hour, default: 0] += weight
+        if let boundary = value.boundary, date < boundary.start,
+           hour == Int(floor(boundary.start.timeIntervalSince1970 / 3600)) {
+            value.boundary?.excluded += weight
+        }
         value.first = min(value.first ?? date, date); value.last = max(value.last ?? date, date)
         sessions[key] = value
+    }
+
+    /// Called on the existing background scan. An older installation without
+    /// coverage of the reset keeps the historical hourly fallback.
+    @discardableResult
+    public mutating func rememberBoundary(provider: ProviderID, start: Date, now: Date) -> Bool {
+        guard start <= now, now.timeIntervalSince(start) <= SessionTokens.paceInterval else { return false }
+        let hour = Int(floor(start.timeIntervalSince1970 / 3600))
+        let hourEnd = Date(timeIntervalSince1970: Double(hour + 1) * 3600 - 1)
+        var changed = false
+        for key in sessions.keys {
+            guard let item = sessions[key], item.provider == provider,
+                  item.boundary?.start != start, let first = item.first, first < start,
+                  (item.observedSince ?? start) <= start, let total = item.hours[hour] else { continue }
+            let included = item.recentWeight(since: start, now: hourEnd)
+            sessions[key]?.boundary = .init(start: start, excluded: max(0, total - included))
+            changed = true
+        }
+        return changed
     }
 
     /// Drops sessions older than the kept window and hours older than eight days.

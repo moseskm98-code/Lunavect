@@ -248,4 +248,22 @@ final class ManualResetIslandTests: XCTestCase {
         XCTAssertNil(IslandForecast.make(remaining: nil, pace: 5, reset: nil, now: end))
         XCTAssertEqual(size,[state.closedSize,state.openSize,state.hostSize])
     }
+    @MainActor func testMonitorOnlyCountsActiveSessions() {
+        func session(_ id: String, _ phase: SessionPhase, _ provider: ProviderID = .codex) -> AgentSession {
+            var item = AgentSession(provider: provider, sessionID: id, title: id, cwd: "/fixture", client: .desktop,
+                                    phase: phase, updatedAt: end, observedAt: end, evidence: .hook)
+            if phase == .running { item.turnStartedAt = end - 60 }
+            return item
+        }
+        func row(_ item: AgentSession, _ rate: Double) -> TokenMonitorRow {
+            TokenMonitorRow(id: item.id, provider: item.provider, title: item.title, project: "Demo", model: "m",
+                            tokens: 100, subagentShare: 0, weekPercent: 2, perHour: rate, last: end)
+        }
+        let a = session("a", .running), b = session("b", .permission)
+        let done = session("done", .ready), other = session("c", .running, .claude)
+        let rows = [row(a, 1.25), row(b, 2.25), row(done, 10), row(other, 50)]
+        XCTAssertEqual(TokenMonitorRow.activeRate(.codex, sessions: [a, b, a, done, other], rows: rows, now: end), 3.5)
+        XCTAssertNil(TokenMonitorRow.activeRate(.codex, sessions: [a, b], rows: [row(a, 1)], now: end))
+        XCTAssertEqual(TokenMonitorRow.activeRate(.codex, sessions: [done, other], rows: rows, now: end), 0)
+    }
 }

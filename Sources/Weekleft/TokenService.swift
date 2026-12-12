@@ -13,6 +13,7 @@ import WeekleftCore
     /// Receives the ledger's days whenever they change, before old days are dropped, and the first day
     /// the archive takes as they are; older days only rise (the first pass, or logs Claude has deleted).
     var onDaily: (([String: [String: TokenCounts]], String) -> Void)?
+    var weeklySnapshots: (() -> [UsageSnapshot])?
     typealias Scan = @Sendable (inout TokenLedger, Date) -> TokenLedger.ScanReport
     private let url: URL?
     private let scan: Scan
@@ -56,14 +57,25 @@ import WeekleftCore
 
     func scanOnce() async {
         let current = ledger, now = clock(), scan = scan
-        let (updated, report) = await withCheckedContinuation { (continuation: CheckedContinuation<(TokenLedger, TokenLedger.ScanReport), Never>) in
+        let boundaries = (weeklySnapshots?() ?? []).compactMap { reading -> (ProviderID, Date)? in
+            guard let week = reading.weekly, let reset = week.resetsAt,
+                  !reading.isStale(window: week, now: now) else { return nil }
+            let start = reset.addingTimeInterval(-Double(week.durationMinutes) * 60)
+            guard start <= now, now.timeIntervalSince(start) <= SessionTokens.paceInterval else { return nil }
+            return (reading.provider, start)
+        }
+        let (updated, report, captured) = await withCheckedContinuation { (continuation: CheckedContinuation<(TokenLedger, TokenLedger.ScanReport, Bool), Never>) in
             queue.async {
                 var copy = current
                 let report = scan(&copy, now)
-                continuation.resume(returning: (copy, report))
+                var captured = false
+                for (provider, start) in boundaries {
+                    if copy.rememberBoundary(provider: provider, start: start, now: now) { captured = true }
+                }
+                continuation.resume(returning: (copy, report, captured))
             }
         }
-        let changed = report.filesRead > 0 || updated.caughtUp != ledger.caughtUp || updated.hasSessionMinutes != ledger.hasSessionMinutes
+        let changed = captured || report.filesRead > 0 || updated.caughtUp != ledger.caughtUp || updated.hasSessionMinutes != ledger.hasSessionMinutes
         if changed {
             var value = updated
             onDaily?(value.daily, replaceFrom(value, now: now))

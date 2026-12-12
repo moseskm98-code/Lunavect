@@ -266,13 +266,7 @@ struct IslandOutcome: Equatable {
     var activePace: Double? {
         guard expanded, let limit = displayedLimit, limit.remaining != nil else { return nil }
         let ids = Set(summary.rows.lazy.filter { $0.provider == limit.provider && $0.phase.isActive }.map(\.id))
-        guard !ids.isEmpty else { return nil }
-        var sum = 0.0
-        for id in ids.sorted() {
-            guard let pace = shares[id]?.perHour else { return nil }
-            sum += pace
-        }
-        return sum
+        return SessionTokenUsage.combinedRate(ids: ids) { shares[$0]?.perHour }
     }
 
     var forecast: IslandForecast? {
@@ -1036,7 +1030,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
         let known = Set(order)
         order += rows.map(\.id).filter { !known.contains($0) }
         let now = Date()
-        if state.expanded && (state.page == .credits || now.timeIntervalSince(state.now) >= 15) { state.now = now }
+        if state.page == .credits { state.now = now }
         if state.hidePrompts != manual.options.privacy { state.hidePrompts = manual.options.privacy }
         let visible = rows.filter { row in
             row.effectivePhase(now: now) != .ready || (manual.options.showCompleted && now.timeIntervalSince(row.updatedAt) < 30)
@@ -1059,6 +1053,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
             if enabled && state.expanded && (usageIDs != shown || now.timeIntervalSince(usageUpdatedAt) >= 15) {
                 usageIDs = shown
                 usageUpdatedAt = now
+                if state.page != .credits { state.now = now }
                 var usage: [String: SessionTokenUsage] = [:]
                 for row in visible where shown.contains(row.id) {
                     usage[row.id] = SessionTokenUsage.make(tokens: store.tokenService, snapshots: store.snapshots, session: row, now: now)
