@@ -931,6 +931,13 @@ final class IslandHostingView: NSHostingView<IslandView> {
     private var area: NSTrackingArea?
     var onChange: (() -> Void)?
 
+    /// AppKit screen coordinates grow upwards. Match NSTrackingArea's
+    /// inclusive top edge, including a pointer resting at screen.frame.maxY.
+    static func contains(_ point: NSPoint, in rect: NSRect?) -> Bool {
+        guard let rect else { return false }
+        return NSMouseInRect(point, rect, false)
+    }
+
     func attach(to view: NSView, screenRect: NSRect) {
         guard let window = view.window else { return }
         let rect = view.convert(window.convertFromScreen(screenRect), from: nil)
@@ -969,13 +976,20 @@ final class IslandHostingView: NSHostingView<IslandView> {
     private let onOpenPanel: () -> Void
     private var panel: NSPanel?
     var anchor: NSView? { enabled ? panel?.contentView : nil }
-    var showingSessionPanel = false
+    var showingSessionPanel = false {
+        didSet {
+            guard showingSessionPanel != oldValue else { return }
+            if showingSessionPanel { cancelPending() }
+            else { track() }
+        }
+    }
     private var subscriptions: Set<AnyCancellable> = []
     private let hover = IslandHoverTracker()
     private var refreshTimer: Timer?
     private var trackTimer: Timer?
     private var pendingTimer: Timer?
-    private var pendingExpand = false
+    private enum Transition { case expand, collapse }
+    private var pendingTransition: Transition?
     private var geometry: NotchGeometry?
     private var screenTop: CGFloat = 0
     private var enabled = false
@@ -1036,8 +1050,15 @@ final class IslandHostingView: NSHostingView<IslandView> {
         appearance.$showsNotchIsland.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] on in
             self?.setEnabled(on)
         }.store(in: &subscriptions)
+        let workspace = NSWorkspace.shared.notificationCenter
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
-            .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.layout() }.store(in: &subscriptions)
+            .merge(with: workspace.publisher(for: NSWorkspace.didWakeNotification),
+                   workspace.publisher(for: NSWorkspace.activeSpaceDidChangeNotification))
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in
+                // The pointer can already be in the new area without an enter event.
+                self?.layout()
+                self?.track()
+            }.store(in: &subscriptions)
     }
 
     private func setEnabled(_ on: Bool) {
@@ -1053,6 +1074,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
                 MainActor.assumeIsolated { guard let self else { return }; self.update() }
             }
             update()
+            track()
         } else {
             collapse()
             hover.detach()
@@ -1187,7 +1209,13 @@ final class IslandHostingView: NSHostingView<IslandView> {
 
     private func layout() {
         guard enabled, let panel else { return }
-        guard let screen = NotchGeometry.preferredScreen else { hover.detach(); panel.orderOut(nil); return }
+        guard let screen = NotchGeometry.preferredScreen else {
+            geometry = nil
+            cancelPending()
+            hover.detach()
+            panel.orderOut(nil)
+            return
+        }
         let geometry = NotchGeometry.make(screen)
         self.geometry = geometry; screenTop = screen.frame.maxY
         if state.notch != geometry.notch.size { state.notch = geometry.notch.size }
@@ -1223,43 +1251,55 @@ final class IslandHostingView: NSHostingView<IslandView> {
         return CGRect(x: geometry.notch.midX - width / 2, y: screenTop - size.height, width: width, height: size.height)
     }
 
-    private func track() {
-        guard enabled, !showingSessionPanel else { return }
+    // Use the same live hit test on entry and at the end of the delay. A
+    // pending close must not win a race with a pointer returning to the panel.
+    private func track(elapsed: Transition? = nil) {
+        guard enabled, !showingSessionPanel, panel?.isVisible == true else { return }
         let point = NSEvent.mouseLocation
+        let rect = state.expanded ? expandedRect : compactRect
+        let inside = IslandHoverTracker.contains(point, in: rect)
+        if panel?.ignoresMouseEvents == inside { panel?.ignoresMouseEvents = !inside }
+
         if state.expanded {
-            // The transparent part of the stable host must not catch clicks below the island.
-            let inside = expandedRect?.contains(point) == true
-            if panel?.ignoresMouseEvents == inside { panel?.ignoresMouseEvents = !inside }
-            if let rect = expandedRect, rect.insetBy(dx: -8, dy: -8).contains(point) { cancelPending(); peekUntil = nil }
-            else if let peekUntil, peekUntil > Date() { cancelPending() }
-            else { peekUntil = nil; schedule(expand: false, after: 0.25) }
-        } else if let rect = compactRect, rect.contains(point) {
-            panel?.ignoresMouseEvents = false
-            schedule(expand: true, after: manual.options.delay)
+            if IslandHoverTracker.contains(point, in: rect?.insetBy(dx: -8, dy: -8)) {
+                cancelPending()
+                peekUntil = nil
+            } else if let peekUntil, peekUntil > Date() {
+                cancelPending()
+            } else {
+                peekUntil = nil
+                if elapsed == .collapse { collapse() }
+                else { schedule(.collapse, after: 0.25) }
+            }
+        } else if inside {
+            if elapsed == .expand { expand() }
+            else { schedule(.expand, after: manual.options.delay) }
         } else {
-            if panel?.ignoresMouseEvents == false { panel?.ignoresMouseEvents = true }
             cancelPending()
         }
     }
-    private func schedule(expand: Bool, after delay: TimeInterval) {
-        if pendingTimer != nil && pendingExpand == expand { return }
-        pendingTimer?.invalidate()
-        pendingExpand = expand
-        pendingTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+
+    private func schedule(_ transition: Transition, after delay: TimeInterval) {
+        guard pendingTransition != transition else { return }
+        cancelPending()
+        pendingTransition = transition
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] timer in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self, self.pendingTimer === timer else { return }
                 self.pendingTimer = nil
-                if expand {
-                    guard !self.showingSessionPanel, self.compactRect?.contains(NSEvent.mouseLocation) == true else {
-                        self.panel?.ignoresMouseEvents = true
-                        return
-                    }
-                    self.expand()
-                } else { self.collapse() }
+                self.pendingTransition = nil
+                self.track(elapsed: transition)
             }
         }
+        pendingTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
-    private func cancelPending() { pendingTimer?.invalidate(); pendingTimer = nil }
+
+    private func cancelPending() {
+        pendingTimer?.invalidate()
+        pendingTimer = nil
+        pendingTransition = nil
+    }
 
     private func navigate(_ page: IslandPage) {
         cancelPending()
@@ -1268,9 +1308,10 @@ final class IslandHostingView: NSHostingView<IslandView> {
             if state.expanded { update() }
         }
         if !state.expanded { expand() }
-        panel?.ignoresMouseEvents = expandedRect?.contains(NSEvent.mouseLocation) != true
+        let inside = IslandHoverTracker.contains(NSEvent.mouseLocation, in: expandedRect)
+        panel?.ignoresMouseEvents = !inside
         if page == .credits { manual.tick() }
-        if expandedRect?.contains(NSEvent.mouseLocation) != true { peekUntil = Date().addingTimeInterval(6) }
+        if !inside { peekUntil = Date().addingTimeInterval(6) }
     }
 
     @discardableResult func present(_ page: IslandPage) -> Bool {
@@ -1288,10 +1329,11 @@ final class IslandHostingView: NSHostingView<IslandView> {
 
     private func expand() {
         guard enabled, !state.expanded, let panel else { return }
+        cancelPending()
         state.now = Date()
         state.expanded = true
         update()
-        panel.ignoresMouseEvents = expandedRect?.contains(NSEvent.mouseLocation) != true
+        panel.ignoresMouseEvents = !IslandHoverTracker.contains(NSEvent.mouseLocation, in: expandedRect)
         // Mouse events stop while the pointer rests; leaving is also checked on a timer.
         trackTimer?.invalidate()
         trackTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in

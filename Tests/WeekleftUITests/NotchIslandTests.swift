@@ -21,6 +21,28 @@ final class NotchIslandTests: XCTestCase {
         XCTAssertEqual(geometry.notch.height, 24)
     }
 
+    @MainActor func testHoverIncludesScreenTopOverBothEarsAndCamera() {
+        let compact = CGRect(x: 582, y: 902, width: 276, height: 30)
+        let expanded = CGRect(x: 498, y: 794, width: 444, height: 138)
+        for rect in [compact, expanded] {
+            for x in [620.0, 720.0, 820.0] {
+                for y in [932.0, 931.5, 931.0, 918.0] {
+                    XCTAssertTrue(IslandHoverTracker.contains(CGPoint(x: x, y: y), in: rect))
+                }
+            }
+        }
+    }
+
+    @MainActor func testHoverRespectsScreenOriginAndExcludesAdjacentDisplayAndTransparentHost() {
+        let rect = CGRect(x: -858, y: -30, width: 276, height: 30)
+        XCTAssertTrue(IslandHoverTracker.contains(CGPoint(x: -720, y: 0), in: rect))
+        XCTAssertFalse(IslandHoverTracker.contains(CGPoint(x: -720, y: 0.5), in: rect))
+        XCTAssertFalse(IslandHoverTracker.contains(CGPoint(x: -720, y: -31), in: rect))
+        XCTAssertFalse(IslandHoverTracker.contains(CGPoint(x: rect.maxX, y: 0), in: rect))
+        XCTAssertFalse(IslandHoverTracker.contains(CGPoint(x: rect.minX - 1, y: 0), in: rect))
+        XCTAssertFalse(IslandHoverTracker.contains(.zero, in: nil))
+    }
+
     func testWaitingSessionsComeFirstAndIdleOnesStayInThePanel() {
         let now = Date()
         func row(_ id: String, _ phase: SessionPhase, _ age: TimeInterval) -> AgentSession {
